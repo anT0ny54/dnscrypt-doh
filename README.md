@@ -1,8 +1,8 @@
 # dnscrypt-proxy 2 + DoH gateway for SnapDeploy
 
-A compact public DNS-over-HTTPS service designed for SnapDeploy's Small container size (512 MB / 0.25 vCPU).
+A compact public DNS-over-HTTPS service for SnapDeploy's Small container (512 MB, 0.25 vCPU). A Go gateway validates DoH traffic and forwards it to a loopback dnscrypt-proxy, which forwards to three pinned HaGeZi resolvers.
 
-## Requested upstreams
+## Upstreams
 
 | Name | DoH endpoint | IPv4 in stamp |
 |---|---|---:|
@@ -10,211 +10,183 @@ A compact public DNS-over-HTTPS service designed for SnapDeploy's Small containe
 | HaGeZiDNS2 | `https://wurzn.hagezi.org/dns-query` | 159.69.155.94 |
 | HaGeZiDNS3 | `https://juuri.hagezi.org/dns-query` | 95.217.163.17 |
 
-The configuration pins these three DoH resolvers with their DNS stamps. `dnscrypt-proxy.toml` defines no `[sources]` table, so the remote public-resolver list is never fetched.
+`dnscrypt-proxy.toml` pins these resolvers with DNS stamps and defines no `[sources]` table, so the remote public-resolver list is never fetched.
+
+The image pins dnscrypt-proxy 2.1.20 and verifies its source archive with SHA-256. The latest upstream release at this review, 2.1.21 (published 2026-11-22), changes how forwarded replies with mismatched DNS questions are handled: they are rejected instead of falling back to regular resolvers. The GitHub release page marks the 2.1.21 tag signature as verified. The gateway also validates the final response's ID, opcode and question before returning it, but that downstream check does not replace the proxy's internal resolver-selection and fallback behavior. The configuration sets its own `netprobe_address` and `bootstrap_resolvers`, so the 2.1.21 default changes are separate from this hardening. Version 2.1.21 is a candidate update, but the image remains pinned to 2.1.20 until a SHA-256 is independently computed for the exact generated source archive and a Docker build plus `dnscrypt-proxy -check` validate the resulting binary and runtime configuration. GitHub does not publish a digest for its generated source archives; no unverified candidate digest is recorded or used in the Dockerfile. Keep the version and independently computed archive checksum paired and update both together. See the [2.1.21 release notes](https://github.com/DNSCrypt/dnscrypt-proxy/releases/tag/2.1.21).
 
 ## Request flow
 
 ```text
-Internet / client
-        |
-        | HTTPS
-        v
-SnapDeploy managed edge / TLS
-        |
-        | HTTP :8080
-        v
+Client
+  | HTTPS
+  v
+SnapDeploy managed edge (TLS)
+  | HTTP :$PORT
+  v
 Go DoH gateway
-  - per-IP fixed-window rate limit
+  - per-client fixed-window rate limit (IPv4 address or IPv6 /64)
   - global concurrency ceiling
-  - bounded request/response validation
-        |
-        | HTTPS 127.0.0.1:8053
-        v
+  - bounded request and response validation
+  | HTTPS 127.0.0.1:8053 (self-signed localhost certificate)
+  v
 dnscrypt-proxy 2.1.20
   - small in-memory cache
   - p2 load balancing
   - 3 pinned HaGeZi DoH upstreams
 ```
 
-SnapDeploy supplies the public TLS certificate and routes HTTP to the container port. The gateway therefore serves plain HTTP on all interfaces (`:$PORT`) and relies on the edge for TLS; only the gateway-to-dnscrypt-proxy hop is loopback-only (`127.0.0.1:8053`, self-signed certificate generated at image build time). `PORT` is read from the environment as required by SnapDeploy.
+SnapDeploy supplies the public certificate and routes HTTP to the container port, so the gateway serves plain HTTP on all interfaces and relies on the edge for TLS. Only the gateway-to-dnscrypt-proxy hop is loopback, and it uses a certificate generated at image build time. `PORT` comes from the environment.
 
 ## Process supervision
 
-The container runs [tini](https://github.com/krallin/tini) as PID 1 for signal forwarding and PID-1 reaping duties. The entrypoint shell remains the direct parent of dnscrypt-proxy and the gateway, checks each child's Linux process state every 500 ms, and explicitly reaps an exited service before shutting the other one down. It does not rely on BusyBox `ash`'s `wait -n`, which has edge cases where an already-exited older child can be missed while a newer child remains running; nor does it use `kill -0` alone, since that can report a zombie as alive.
-Signal and exit traps are installed before configuration validation and service startup, so a stop signal during the startup window runs the same cleanup. The one exception is a signal that arrives in the few microseconds between a service's fork and the shell recording its PID: the shell then cannot signal that service directly because it does not yet know its PID. Tini's default mode forwards signals to its immediate child (the entrypoint) and does not kill arbitrary grandchildren. When the entrypoint exits, Tini exits too, and the container runtime tears down the container's PID namespace, including any process left behind. Once shutdown begins, further `SIGTERM`, `SIGINT`, or `SIGHUP` signals are ignored until both services have stopped, so a repeated signal cannot cut the gateway's drain short or leave dnscrypt-proxy running. Child PIDs are validated as numeric before their process state is read.
-
-`entrypoint.sh`:
+The container runs [tini](https://github.com/krallin/tini) as PID 1 for signal forwarding and reaping. `entrypoint.sh` is the direct parent of both services:
 
 1. Validates the dnscrypt-proxy configuration with `-check`.
-2. Starts dnscrypt-proxy (logging to stderr; no `log_file`, so the unprivileged user never reopens `/dev/stdout`) and then the gateway.
-3. Checks both child process states every 500 ms and exits with status 1 if either process dies.
-4. On `SIGTERM`, `SIGINT`, or `SIGHUP`, stops the gateway first so in-flight requests can drain for up to 5 seconds, then stops dnscrypt-proxy. Signals received during this shutdown are ignored.
+2. Starts dnscrypt-proxy, which logs to stderr (no `log_file`, so the unprivileged user never reopens `/dev/stdout`), then starts the gateway.
+3. Every 500 ms checks each child's Linux process state through `/proc`, and exits with status 1 if either service stops. The check treats zombies as stopped, and it validates PIDs as numeric before reading them. It does not use `kill -0` (which reports zombies as alive) or BusyBox `wait -n` (which can miss an already-exited older child).
+4. On `SIGTERM`, `SIGINT` or `SIGHUP`, stops the gateway first so in-flight requests drain for up to 5 seconds, then stops dnscrypt-proxy. Further stop signals are ignored until both have stopped, so a repeated signal cannot cut the drain short or orphan dnscrypt-proxy.
+
+Traps are installed before validation and startup, so a stop signal during startup takes the same cleanup path. The one gap is a signal arriving in the instant between a fork and the shell recording its PID. Tini forwards signals to the entrypoint only, and when the entrypoint exits, the container runtime tears down the PID namespace.
 
 ## Configuration
 
-All gateway settings are environment variables. Invalid or out-of-range numeric values fall back to the defaults. The gateway exits during startup for an invalid `DOH_PATH` or if its listen port cannot be bound.
+All gateway settings are environment variables. Invalid or out-of-range numeric values fall back to the default. The gateway exits at startup for an invalid `DOH_PATH` or a port it cannot bind.
 
-| Variable | Gateway default | Image default | Valid range / notes |
-|---|---|---|---|
-| `PORT` | `8080` | `8080` | HTTP listen port, 1-65,535; the gateway and health check fall back to `8080` for invalid values. Docker Compose also uses `PORT` for published-port interpolation, so Compose overrides must be valid. Normally managed by SnapDeploy |
-| `DOH_PATH` | `/dns-query` | `/dns-query` | Canonical absolute path; must not be `/` or `/health`, or contain `?`, `#` or `%` |
-| `RATE_LIMIT` | `99` | `99` | 1-1,000,000 requests per window per client (IPv4 address or IPv6 /64) |
-| `RATE_WINDOW_SECONDS` | `60` | `60` | 1-86,400 |
-| `MAX_DNS_MESSAGE_BYTES` | `8192` | `8192` | 512-65,535 |
-| `MAX_CONCURRENCY` | `16` | `16` | 1-16; hard ceiling for the 0.25 vCPU tier |
-| `MAX_CLIENT_IPS` | `8192` | `8192` | 64-32,768 tracked clients (IPv4 addresses or IPv6 /64 prefixes) |
-| `TRUST_PROXY_HEADERS` | `false` | `true` | `1/true/yes/on` or `0/false/no/off`; Compose defaults to `false` for direct local publishing |
-| `GOMAXPROCS`, `GOMEMLIMIT` | Go runtime defaults | `1`, `160MiB` | Applies independently to each Go process |
+| Variable | Default | Valid range and notes |
+|---|---|---|
+| `PORT` | `8080` | 1-65,535. Invalid values fall back to `8080` in both the server and the health check. Compose also uses it for port interpolation, so overrides must be valid. Normally managed by SnapDeploy. |
+| `DOH_PATH` | `/dns-query` | Canonical absolute path (see rules below). |
+| `RATE_LIMIT` | `99` | 1-1,000,000 requests per window per client. |
+| `RATE_WINDOW_SECONDS` | `60` | 1-86,400. |
+| `MAX_DNS_MESSAGE_BYTES` | `8192` | 512-65,535. |
+| `MAX_CONCURRENCY` | `16` | 1-16, the hard ceiling for the 0.25 vCPU tier. |
+| `MAX_CLIENT_IPS` | `8192` | 64-32,768 tracked clients. |
+| `TRUST_PROXY_HEADERS` | `false` in the gateway, `true` in the image | `1/true/yes/on` or `0/false/no/off`. Compose defaults to `false`; see Proxy-header trust. |
+| `GOMAXPROCS`, `GOMEMLIMIT` | Go defaults | Set to `1` and `160MiB` in the image. Each applies to each Go process separately. |
 
-The image itself sets only `PORT`, `TRUST_PROXY_HEADERS`, `GOMAXPROCS` and `GOMEMLIMIT`. Every other value in the table comes from the gateway's built-in defaults in `main.go`, so the "Image default" column is the same as the gateway default for those rows.
+The image sets only `PORT`, `TRUST_PROXY_HEADERS`, `GOMAXPROCS` and `GOMEMLIMIT`. Every other value comes from the defaults in `main.go`, so the table cannot drift from the code.
 
 ### `DOH_PATH` rules
 
-A custom path must be reachable exactly as configured. The gateway rejects:
+The gateway rejects a path that:
 
-- paths not starting with `/`;
-- `/` and `/health`, which are reserved;
-- paths containing `?`, `#` or `%` (query/fragment delimiters and percent signs make the configured decoded path ambiguous with its escaped URL spelling);
-- repeated slashes or dot segments, which create non-canonical and ambiguous URL paths.
+- does not start with `/`;
+- is `/` or `/health`, which are reserved;
+- contains `?`, `#` or `%`, which would make the decoded path ambiguous with its escaped spelling;
+- has repeated slashes or dot segments.
 
-A single trailing slash is allowed.
-
-The internal upstream URL `https://127.0.0.1:8053/dns-query` is fixed in `main.go` and `dnscrypt-proxy.toml`; `DOH_PATH` changes only the public path.
+One trailing slash is allowed. The upstream URL `https://127.0.0.1:8053/dns-query` is fixed in `main.go` and `dnscrypt-proxy.toml`; `DOH_PATH` changes only the public path.
 
 ## Rate limiting and backpressure
 
-The default allows 99 `/dns-query` requests per fixed 60-second window per client. A client is an IPv4 address, or the /64 prefix of an IPv6 address, so a single IPv6 subscriber cannot obtain extra quota by rotating addresses inside its /64. Malformed requests on supported methods consume quota; `/health` and `/` are not rate-limited.
+Each client gets 99 `/dns-query` requests per fixed 60-second window by default. A client is an IPv4 address or the /64 prefix of an IPv6 address, so one IPv6 subscriber cannot multiply its quota by rotating addresses. IPv4-mapped IPv6 addresses are normalized to IPv4 before keying. Malformed requests on supported methods still consume quota. `/health` and `/` are not rate-limited.
 
-The limiter normalizes IPv4-mapped IPv6 addresses to plain IPv4 before keying, and uses 64 shards, lazy per-shard maps, direct map-value entries, and a global atomic entry cap. A shard map is only allocated after a new identity successfully reserves a global table slot, so rejected identities do not create empty maps when the table is full. This avoids rejecting a client merely because one hash shard fills before the configured client-table limit is reached. Cleanup releases a shard map when its last expired entry is removed, returning its bucket storage instead of retaining it through later client churn. Its cleanup interval is the configured window capped at 30 seconds. Request admission and cleanup share a non-decreasing logical clock derived from wall time and monotonic elapsed time; an atomic maximum also clamps delayed, out-of-order samples from concurrent shards. A backwards system-clock correction cannot move limiter time into an earlier window, and the logical clock keeps advancing with elapsed real time so quota windows and `Retry-After` countdowns do not freeze. Requests from an already-tracked client that exceed their quota receive HTTP 429 with `Retry-After` set to the remaining whole seconds until the next logical window boundary; when the global client-tracking table is full, new identities receive HTTP 503 with `Retry-After: 1` instead of being misreported as per-client rate limits.
+The limiter has 64 shards with lazily allocated maps and one global atomic entry cap. A shard map is allocated only after a new client reserves a global slot, so a full table never creates empty maps, and a shard filling early never rejects a client while the table has room. Cleanup runs every `min(window, 30 s)`, reclaims expired entries, and releases a shard map once it empties.
 
-A global concurrency semaphore defaults to 16 simultaneous DoH requests. It is acquired before request-body/base64 parsing so CPU and memory spent on decoding are bounded under request floods. When full, new requests receive HTTP 503 with `Retry-After: 1` (the same response used for client-table-capacity and invalid-client-IP failures); the slot is released for every response path. Any request body a handler leaves unread is bounded by a dedicated 2-second deadline (best effort, via `http.ResponseController`), including bodies on unsupported methods, unknown paths, and requests rejected by concurrency or rate/client admission, so net/http's post-handler cleanup does not wait for the full 7-second request-read timeout. For admitted DoH requests, the deadline starts immediately before parsing so admission time does not reduce the body-read budget. A DoH `POST` body uses the same deadline while being read; the deadline is cleared only after an accepted body reaches EOF. It must be cleared then because net/http's background connection read would otherwise hit it while the request waits for the upstream and cancel the request context, aborting slow but valid lookups with a 502. Validation rejections and streaming size-limit exits that leave a body unread retain the short deadline while net/http handles those bytes. The upstream wait is bounded by its own 6-second context.
+Time comes from a forward-only logical clock: wall time plus monotonic elapsed time, with an atomic maximum that clamps late samples from concurrent shards. A backwards wall-clock correction cannot reopen an exhausted window, and `Retry-After` countdowns keep moving.
 
-## SnapDeploy deployment
+- An over-quota client gets 429 with `Retry-After` set to the whole seconds left in the current window.
+- A new client when the table is full gets 503 with `Retry-After: 1`. It is never misreported as rate-limited.
 
-1. Push this directory to GitHub.
-2. Deploy it in SnapDeploy with the Small container size.
-3. No secrets are required; SnapDeploy manages `PORT`.
-4. Keep `TRUST_PROXY_HEADERS=true` so the gateway uses the client IP supplied by SnapDeploy's managed edge.
-5. If desired, set a canonical custom `DOH_PATH`.
-6. The public endpoint is:
+A global semaphore caps concurrent DoH requests at 16. It is acquired before any body reading or base64 decoding, so a flood cannot consume CPU or memory. When it is full, new requests get 503 with `Retry-After: 1`, and the slot is released on every response path.
 
-```text
-https://YOUR-APP.containers.snapdeploy.app/dns-query
-```
-
-or the configured custom domain on an Always-On container.
+Handlers set a 2-second read deadline, on a best-effort basis through `http.ResponseController`, whenever a request body will be left unread. This covers unsupported methods, unknown paths, and requests rejected by concurrency or admission, so net/http's post-handler cleanup does not wait for the server's longer read timeout. An admitted DoH request starts the same 2-second deadline just before parsing; POST bodies therefore have a 2-second read budget even though `http.Server.ReadTimeout` is 7 seconds. Starting it after admission means time spent waiting for admission does not shorten that budget. The deadline is cleared as soon as a POST body reaches EOF, even if DNS validation then rejects it. It must be cleared then, because net/http's background read would otherwise hit it while the request waits for the upstream and cancel valid slow lookups. Rejections that leave bytes unread keep the short deadline. The upstream wait has its own 6-second context.
 
 ## Endpoints
 
 ### `GET /health`
 
-Returns `200` with `{"service":"minimal-hagezi-doh","status":"ok","uptime":"..."}` when the gateway can complete a real TLS handshake with the local dnscrypt-proxy DoH listener; otherwise it returns `503` with the same fields and `"status":"starting"`. The TCP dial and the TLS handshake share a single 500 ms deadline (one context covers both), and the result is cached for 2 seconds so orchestrator checks do not create excessive handshake load. If a check arrives while another probe is still running (the handshake can take up to 500 ms), it receives the last cached result instead of waiting; the first check after the probe completes reports the fresh state.
-
-A real TLS handshake is required because a bare TCP open/close is logged by Go's HTTP server as a spurious TLS EOF. `GET` and `HEAD` are supported; other methods return 405 with a JSON error body.
+Returns `200` with `{"service":"minimal-hagezi-doh","status":"ok","uptime":"..."}` once the gateway completes a real TLS handshake with the local dnscrypt-proxy listener. Otherwise it returns `503` with `"status":"starting"`. The dial and handshake share one 500 ms deadline, and the result is cached for 2 seconds. A check that arrives during a running probe gets the last cached result rather than waiting. A real handshake is needed because a bare TCP open and close is logged by Go's HTTP server as a spurious TLS EOF. `GET` and `HEAD` are supported; other methods get 405 with `Allow: GET, HEAD`.
 
 ### `GET /`
 
-Returns a small service-information JSON response with three fields: `service`, `endpoint` (the configured `DOH_PATH`), and `rateLimit`. The `rateLimit` text is `<RATE_LIMIT> requests/<RATE_WINDOW_SECONDS>s per client (IPv4 address or IPv6 /64)`, matching the limiter's client identity. `GET` and `HEAD` are supported; other methods return 405 with `Allow: GET, HEAD` and a JSON error body.
+Returns `{"endpoint":"<DOH_PATH>","rateLimit":"<RATE_LIMIT> requests/<RATE_WINDOW_SECONDS>s per client (IPv4 address or IPv6 /64)","service":"minimal-hagezi-doh"}`. The rate-limit text names the same client identity the limiter uses. `GET` and `HEAD` only.
+
+Both JSON responses are encoded from fixed-field structs, so polling allocates no maps.
 
 ### Unknown paths
 
-Any other path returns 404 with a JSON error body, consistent with every other error response. The gateway dispatches paths directly rather than through `http.ServeMux`, so dot segments and repeated slashes are not silently redirected to a different endpoint. It also rejects alternate percent-encoded spellings of a registered path (for example, `/%68ealth` or `/dns%2Dquery`) instead of routing them after URL decoding. Canonical escaping for characters that require it remains supported.
+Any other path gets a JSON 404. Paths are dispatched directly rather than through `http.ServeMux`, so dot segments and repeated slashes are never silently redirected. Alternate percent-encoded spellings of a registered path, such as `/%68ealth` or `/dns%2Dquery`, get 404 rather than being decoded into a match. Canonical escaping of characters that need it still works.
 
 ### DoH requests
 
-`GET` and `POST` are supported on `DOH_PATH`; other methods return 405 with `Allow: GET, POST` and a JSON error body.
+`GET` and `POST` are supported on `DOH_PATH`. Other methods get 405 with `Allow: GET, POST`.
 
-- `POST` requires `Content-Type: application/dns-message` and a body no larger than `MAX_DNS_MESSAGE_BYTES`. Request and upstream-response bodies are read through one size-bounded helper that pre-sizes its buffer from `Content-Length`.
-- `GET` requires exactly one RFC 8484 `dns` parameter whose parsed value is raw URL-safe base64 without padding and is canonical: a spelling whose unused final padding bits are nonzero is rejected. This makes the decoded parameter value canonical; `url.ParseQuery` still performs normal URI percent-decoding, so equivalent percent-encoded URL spellings are not treated as distinct DNS-message encodings. Duplicate `dns` parameters, malformed query strings, and line breaks inside the decoded value are rejected. The encoded parameter is hard-capped at 12,288 characters, which caps the decoded message at 9,216 bytes; with the default `MAX_DNS_MESSAGE_BYTES=8192` the binding limit is 10,923 characters (`base64.RawURLEncoding.EncodedLen(8192)`). `MAX_DNS_MESSAGE_BYTES` values above 9,216 therefore only take effect for `POST`. The encoded ceiling is `EncodedLen(MAX_DNS_MESSAGE_BYTES)`, and that alone bounds the decoded GET message, so no separate decoded-size check runs.
-- A long single-parameter query is rejected with 414 before parsing. Only `&` counts as a tolerated parameter separator: `url.ParseQuery` rejects query settings containing `;`, so a semicolon does not exempt an oversized query from the fast-fail. Extra query parameters remain tolerated; in that case the total query is bounded by `MaxHeaderBytes`, and the `dns` value is independently checked against its encoded-size ceiling.
-- DNS message structure is validated before forwarding: exactly one uncompressed question, no answer or authority records in queries, and at most one root-owned EDNS OPT record anywhere in the query's additional section (as permitted by [RFC 6891](https://www.rfc-editor.org/rfc/rfc6891)). This gateway deliberately accepts only OPT in client-query Additional records: TSIG- and SIG(0)-signed queries are rejected because the gateway does not authenticate transaction signatures. Upstream responses may contain TSIG or SIG(0), but those records are only structurally checked for required final-record placement under [RFC 8945](https://www.rfc-editor.org/rfc/rfc8945) (which obsoletes RFC 2845) and [RFC 2931](https://www.rfc-editor.org/rfc/rfc2931); their cryptographic signatures are not verified by the gateway. The parser also validates EDNS option framing, rejects trailing bytes, enforces the 255-byte name limit, and applies a 4,096-record ceiling. Compression pointers in resource-record owner names must point backward to an earlier non-root label sequence whose full label data and terminating root octet occur before the pointer itself; a name may contain literal labels before its one pointer, but the pointer target may not be another pointer. Pointers to root terminators, overlapping label data, and nested pointer chains are rejected, following the defensive guidance in [RFC 9267 Section 2](https://www.rfc-editor.org/rfc/rfc9267.html#section-2). Label payload bytes are treated as opaque octets, not as name-encoding markers. Upstream responses reject duplicate or misplaced OPT records and malformed EDNS option framing. Other RR-type-specific RDATA is kept opaque after its declared length is bounds-checked; the gateway validates DNS message framing rather than interpreting every RR type's internal schema.
-- Upstream responses must be valid DNS responses with matching ID, opcode, and question. DNS question names are compared case-insensitively as required by DNS name semantics; QTYPE and QCLASS must match exactly.
-- Upstream errors return 502; upstream timeouts return 504; the upstream deadline is 6 seconds and covers response-body reads.
-- The gateway requires exactly HTTP 200 from its fixed local dnscrypt-proxy upstream as a deliberately strict integration contract. This is narrower than generic DoH semantics: [RFC 8484 Section 4.2.1](https://www.rfc-editor.org/rfc/rfc8484#section-4.2.1) describes successful 2xx responses for valid DNS messages. Any non-200 status (including other 2xx codes), redirects, invalid content types, and oversized responses are rejected with 502.
-- Small upstream error bodies are drained to EOF within the configured size cap so the loopback connection can be reused. Known-oversized bodies are rejected without reading them, and unknown-length bodies are read only up to the cap plus one byte; a connection is discarded when its body cannot be fully drained within that bound.
-- Successful responses carry `Cache-Control: no-store`; dnscrypt-proxy retains its own bounded in-memory cache.
-- Rate-limited clients receive 429 with `Retry-After` set to the remaining whole seconds until the next logical fixed-window boundary. A backwards wall-clock correction does not move limiter time backwards or pause its progression; elapsed monotonic time keeps the retry countdown moving.
+- **POST** requires `Content-Type: application/dns-message` and a body no larger than `MAX_DNS_MESSAGE_BYTES`. The body is read through a size-bounded helper that pre-sizes its buffer from `Content-Length`.
+- **GET** requires exactly one `dns` parameter holding raw URL-safe base64 without padding. Non-canonical spellings are rejected: the final character's unused padding bits must be zero. Duplicate `dns` parameters, malformed query strings and CR or LF inside the value are rejected.
+- **GET size limit.** Two ceilings apply. The absolute cap is 12,288 encoded characters, which decodes to at most 9,216 bytes, so any message larger than 9,216 bytes can only be sent by POST. The configured ceiling is `EncodedLen(MAX_DNS_MESSAGE_BYTES)`; with the default of 8,192 that is 10,923 characters (the binding limit). A single-parameter query longer than the absolute cap is rejected with 414 before parsing. Only `&` counts as a separator tolerated in that check, because `url.ParseQuery` rejects `;`. Extra parameters are allowed, bounded by `MaxHeaderBytes`.
+- **Message validation** runs before anything is forwarded. A query must contain exactly one uncompressed question, no answer or authority records, and at most one root-owned EDNS OPT record in Additional ([RFC 6891](https://www.rfc-editor.org/rfc/rfc6891)). TSIG and SIG(0) signed queries are rejected, because the gateway does not authenticate signatures. The parser checks EDNS option framing, rejects trailing bytes, enforces the 255-byte name limit and caps records at 4,096. Name compression is single-hop: a pointer must target an earlier non-root label sequence that ends before the pointer, nested pointers are rejected, and label payload bytes are opaque ([RFC 9267 Section 2](https://www.rfc-editor.org/rfc/rfc9267.html#section-2)).
+- **Upstream responses** must match the query's ID, opcode and question. Question names compare case-insensitively; QTYPE and QCLASS compare exactly. Responses may carry TSIG or SIG(0), but the gateway only checks that they sit in the final Additional position ([RFC 8945](https://www.rfc-editor.org/rfc/rfc8945), [RFC 2931](https://www.rfc-editor.org/rfc/rfc2931)). It does not verify their signatures. Duplicate or misplaced OPT records and malformed EDNS options are rejected.
+- **Upstream status and redirects.** The gateway requires exactly HTTP 200 from its fixed local upstream. This is stricter than [RFC 8484 Section 4.2.1](https://www.rfc-editor.org/rfc/rfc8484#section-4.2.1), which allows any 2xx. Redirects are not followed. Non-200 status, wrong content type and oversized responses return 502.
+- **Timeouts.** The 6-second upstream deadline covers response headers, successful body reads and the bounded drain of an error body. A deadline expiry returns 504, and any other upstream failure returns 502.
+- **Bounded reads.** A known-oversized upstream body is rejected without being read. Unknown-length bodies are read only up to the limit plus one byte. A connection that cannot be drained within that bound is discarded.
+- Successful responses carry `Cache-Control: no-store`. dnscrypt-proxy keeps its own bounded cache.
 
 ## Proxy-header trust
 
-The gateway binary defaults to `TRUST_PROXY_HEADERS=false`; the container image sets it to `true` for the SnapDeploy deployment behind its managed edge. Docker Compose intentionally defaults to `false` because it publishes the container port directly and must not assume a trusted proxy is in front. Compose resolves `TRUST_PROXY_HEADERS` from the shell or project `.env`, so you can explicitly set it to `true` only when a trusted edge overwrites the forwarding headers before they reach the gateway.
-
-Keep `true` only while a front edge overwrites `CF-Connecting-IP` and `X-Forwarded-For`. If the port is directly reachable with no such edge, use `false`: trusting spoofable headers lets clients bypass per-client rate limits. IPv6 zone identifiers are stripped before rate limiting either way.
+The gateway binary defaults to `TRUST_PROXY_HEADERS=false`. The image sets it to `true` for SnapDeploy, whose managed edge overwrites `CF-Connecting-IP` and `X-Forwarded-For`. Compose defaults to `false` because it publishes the container port directly. Set `true` there only when a trusted edge overwrites those headers. If the port is reachable with no such edge, keep `false`, because spoofed headers would let clients bypass per-client limits. IPv6 zone identifiers are stripped before limiting in either mode.
 
 ## Performance notes
 
-The image sets:
+- The image sets `GOMAXPROCS=1` and `GOMEMLIMIT=160MiB`. These apply separately to the gateway and to dnscrypt-proxy.
+- dnscrypt-proxy cache: 16,384 entries. Local client ceiling: 16. Client-identity ceiling: 8,192. Gateway concurrency: 16. Default DNS message size: 8,192 bytes.
+- Common GET queries (`dns=` followed only by base64url characters) skip `url.ParseQuery` and avoid its values-map allocation. On Go 1.23.2 in this review sandbox, `BenchmarkReadDNSQueryGET` measured 83.58–84.42 ns/op, 32 B/op and one allocation per operation across three runs. This local microbenchmark is not a throughput claim. Any other shape, including percent-encoded or multi-parameter queries, uses the parser fallback. `TestPlainDNSParamMatchesParseQuery` checks the fast path against `url.ParseQuery`.
+- Header blocks are capped at 16 KiB for inbound requests, the loopback upstream response and the health-check response. The upstream transport caps connections at the concurrency limit, and the response body has its own size bound.
+- Timeouts: 2 seconds for request headers, a 7-second server-level read timeout, a tighter 2-second handler-managed body-read deadline, a 6-second upstream context, and a 13-second response-write deadline (the conservative 7-second read window plus 6 seconds upstream). The handler-managed deadline is the effective body-read budget after admission.
+- The gateway binds its socket before announcing startup, validates the path before serving, drains for up to 5 seconds on shutdown, and never follows upstream redirects.
 
-- `GOMAXPROCS=1`
-- `GOMEMLIMIT=160MiB`
+## Build, test and run
 
-Those Go settings apply independently to the gateway and dnscrypt-proxy. The 512 MB container also uses:
-
-- dnscrypt-proxy cache: 16,384 entries
-- localhost DNS client ceiling: 16
-- public client-identity ceiling: 8,192
-- gateway concurrency ceiling: 16
-- default DNS message size: 8,192 bytes
-
-The `/health` and `/` JSON responses are encoded from fixed-field structs, so the orchestrator's fixed-interval polls do not allocate a map on every request; their keys remain in alphabetical order. The gateway binds its socket before announcing startup, validates the configured path before serving, drains for up to 5 seconds on shutdown, and does not follow upstream redirects. The aggregate inbound request-header limit (including the request line), loopback-upstream response-header limit, and local health-check response-header limit are each 16 KiB; these cap the complete header blocks, not individual fields. The upstream transport also limits connections to the configured concurrency, while DNS response bodies have their own message-size bound. The HTTP request-read timeout is 7 seconds, with a 2-second header timeout. A best-effort 2-second read deadline is applied to every request body a handler leaves unread, including bodies rejected by routing, method, concurrency, or rate/client-admission checks. For admitted DoH requests, the deadline starts immediately before body/query parsing, not while waiting for admission. DoH `POST` bodies use that same short deadline while being read; it is cleared only after EOF so the background connection read cannot cancel a valid request while it waits for upstream. Rejected or oversized bodies that remain unread keep the short deadline while net/http handles them. The 13-second response-write deadline overlaps that read window — net/http resets it when a request's headers are read — and is sized as 7 seconds of request reading plus the full 6-second upstream deadline, so a slow accepted request is not cut off before the upstream budget expires.
-
-## Local build and run
-
-The module declares `go 1.27`; use Go 1.27 or newer for local checks. The
-Dockerfile pins Go 1.27.4 and refuses to produce an image when the test suite
-or `go vet` fails.
+The module declares `go 1.27`. The Dockerfile pins Go 1.27.4, and the image build runs `go test ./...` and `go vet ./...` before producing binaries, so a failing test or vet error stops the build.
 
 ```bash
 go test -count=1 ./...
 go test -race -count=1 ./...
 go test -cover -count=1 ./...
 go vet ./...
-```
-
-The `-count=1` flag forces a fresh test run instead of reusing Go's test cache.
-`go test -cover -count=1 ./...` prints statement coverage for the gateway
-package.
-
-For additional DNS parser hardening, run the fuzz target for a bounded period:
-
-```bash
+go test -run='^$' -bench=BenchmarkReadDNSQueryGET -benchmem ./...
 go test -fuzz=FuzzParseDNSMessage -fuzztime=30s ./...
-```
-
-```bash
 docker compose up --build
 ```
 
-The Compose service optionally loads variables from `.env` (this needs Docker Compose 2.24 or newer):
+`-count=1` disables Go's test cache. The fuzz target is a bounded extra check on the DNS parser.
+
+Compose reads `.env` if present (this needs Docker Compose 2.24 or newer):
 
 ```bash
 cp .env.example .env
 ```
 
-The template activates only `PORT` and `TRUST_PROXY_HEADERS`. Every other setting is commented out at its built-in default from `main.go`, so the template cannot drift from the code; uncomment a line only to change that value.
+The template activates only `PORT` and `TRUST_PROXY_HEADERS`. Every other setting is commented out at its built-in default, so uncomment a line only to change it. Compose passes its resolved `PORT` into the container and uses the same value for the host and container port mapping, including when a shell variable overrides `.env`.
 
-Keep real settings in `.env` or a variant such as `.env.local`, `.env.production`, or `production.env`. A single pattern, `*.env*`, makes Git ignore these files at any directory depth, with a root-anchored exception for only `/.env.example`; nested files named `.env.example` remain ignored. Docker uses the recursive `**/*.env*` pattern to exclude the same files from the build context. The root template remains available in Git but is not needed in the image.
+Real settings belong in `.env` or a variant such as `.env.local`, `.env.production` or `production.env`. The `*.env*` pattern makes Git ignore these at any depth, with `/.env.example` as the only exception. The build context excludes the same files through `**/*.env*`, along with documentation, Compose and workflow files, ZIP archives and `keep-alive.txt`. Only `go.mod`, `main.go`, `main_test.go`, `dnscrypt-proxy.toml`, `entrypoint.sh` and the Dockerfile reach the builder.
 
-The image bakes in `TRUST_PROXY_HEADERS=true` for SnapDeploy. Compose deliberately overrides that with a local default of `false`, because its published port is directly reachable; the value can be overridden from the shell or project `.env` when an actual trusted proxy overwrites forwarding headers (see "Proxy-header trust"). The supplied `.env.example` also uses `false` for this reason. Compose explicitly passes its resolved `PORT` value into the container and uses the same value for the host/container port mapping, including when a shell environment variable overrides `.env`.
-
-The multi-stage Dockerfile checksum-verifies the pinned Go and dnscrypt-proxy archives, runs the gateway tests and `go vet`, and builds both binaries. File modes and ownership in the runtime image are set with `COPY --chmod`/`--chown` (BuildKit) instead of a separate `RUN chmod`, which would duplicate the binaries in an extra layer. The `.dockerignore` keeps the build context minimal: it excludes documentation, Compose files, Git and workflow metadata, local `.env*` and `*.env*` files at any directory depth (using Docker’s `**` wildcard), ZIP release artifacts and the workflow-generated `keep-alive.txt`, so only the Dockerfile, `go.mod`, `main.go`, `main_test.go`, `dnscrypt-proxy.toml` and `entrypoint.sh` reach the builder. These are exactly the files the Dockerfile copies, and `main_test.go` is required because the build runs `go test`. The runtime image installs only the `ca-certificates` and `tini` packages (no unused `tzdata`), includes the required binaries, configuration, entrypoint and local certificate, runs as the unprivileged `doh` user, exposes port 8080, and defines a `HEALTHCHECK` that runs `doh-gateway -healthcheck` every 15 seconds. That mode requests `/health` on the port the gateway binds, using the gateway's own validation and `8080` fallback, so the check cannot drift from the server's port handling. It connects directly to the loopback listener, does not follow redirects, and requires the gateway service identity and `status: "ok"` in the bounded JSON response, preventing an unrelated local service from accidentally making the health check pass.
+The Dockerfile checksum-verifies the pinned Go and dnscrypt-proxy archives, then runs tests and `go vet` and builds both binaries. File modes and ownership are set with `COPY --chmod` and `--chown`, not a separate `RUN chmod` that would duplicate the binaries in a layer. The runtime image installs only `ca-certificates` and `tini`, runs as the unprivileged `doh` user, exposes port 8080, and defines a `HEALTHCHECK` that runs `doh-gateway -healthcheck` every 15 seconds. That mode requests `/health` on the port the gateway binds, using the same validation and fallback, and it requires the service identity and `status: "ok"` in a bounded JSON body. An unrelated local service returning 200 therefore cannot pass.
 
 ## Testing
 
-The test suite in `main_test.go` covers:
+`main_test.go` covers:
 
-- **DNS wire format:** one uncompressed question, opaque high bytes in label payloads, the 255-byte name boundary, single-hop backward compression pointers to non-root labels in resource-record owner names (including valid literal-label prefixes followed by a pointer to a prior complete name, and rejection of nested pointers, root-terminator targets, and target label data overlapping the pointer), the 4,096-record ceiling, EDNS option framing, one root-owned OPT record at any Additional-section position, rejection of TSIG/SIG(0)-signed client queries, duplicate/misplaced OPT rejection, and final-record placement for TSIG and SIG(0) in upstream responses.
-- **GET and POST input:** strict raw base64url decoding, rejection of non-canonical base64url spellings, and line-break rejection, duplicate/malformed query parameters, oversized-query fast-fail without rejecting valid extra parameters, the encoded-to-decoded size bound, content-type and body-size validation, streaming limits for unknown-length POST bodies, and read-deadline behavior for admitted and rejected bodies.
-- **Rate limiting:** IPv6 /64 grouping, IPv4-mapped address normalization, lazy sharded maps, global client-table capacity, concurrent per-client quota enforcement, out-of-order clock-sample clamping, monotonic-clock rollback protection, `Retry-After` values, 429/503 responses, cleanup, and release of empty shard maps.
-- **Body reading:** the size-bounded reader's exact-hint single-allocation guarantee (`TestReadLimitedExactHintAllocatesOnce`, no regrowth when the body matches its Content-Length), its `limit+1` bound for both initial capacity and growth (`TestReadLimitedInitialCapacityDoesNotExceedLimitPlusOne`, `TestReadLimitedLimitPlusOneBoundsGrowth`), its handling of over-limit, oversized-hint, and lying-hint inputs (`TestReadLimited`), its `io.ErrNoProgress` guard after 100 consecutive zero-byte, nil-error reads (`TestReadLimitedReturnsErrNoProgressForStalledReader`), and its results under short, randomized reads with a fixed seed (`TestReadLimitedRandomizedChunkedReads`).
-- **HTTP routing and client identity:** the root endpoint's rate-limit description (which must name the same client identity the limiter uses), proxy-header parsing, path validation, JSON 404 responses, non-redirecting rejection of repeated slashes/dot segments/encoded aliases, canonical path escaping, allowed methods, and JSON responses on `/health` and `/`.
-- **Upstream and health handling:** response ID/opcode/question matching, HTTP status and content-type validation, redirect rejection, bounded response/error-body reads and 16 KiB response-header ceilings for both the loopback upstream response and local health-check response, upstream timeout handling (504 for a deadline that expires before response headers or during the body read, `TestDoHUpstreamDeadlineReturnsGatewayTimeout`), health-probe caching, the shared dial-plus-handshake deadline, and `-healthcheck` port resolution and exit codes.
+- **DNS wire format:** question shape, label bytes, the 255-byte name boundary, single-hop compression, the record ceiling, EDNS framing and placement, TSIG and SIG(0) placement and rejection, and nested or overlapping pointers.
+- **GET and POST input:** base64url canonicality, line breaks, duplicate or malformed parameters, the fast-path equivalence with `url.ParseQuery`, the 414 fast-fail, content-type and body-size checks, streaming limits, and read-deadline behaviour.
+- **Rate limiting:** IPv6 /64 grouping, IPv4-mapped normalization, lazy shards, global capacity, concurrent quota enforcement, clock-step handling, `Retry-After` values, cleanup, and release of empty shard maps.
+- **Body reading:** the exact-hint single-allocation guarantee, `limit+1` bounds for reads and error-body drains, no-progress handling for stalled readers, and a randomized chunked-read check with a fixed seed.
+- **Routing and identity:** path validation, dispatch without redirects, encoded-path aliases, JSON responses, allowed methods, and the root endpoint's rate-limit text.
+- **Upstream and health:** ID, opcode and question matching, status and content-type checks, redirect refusal, size bounds, 504 versus 502 mapping, health-probe caching and deadline, and `-healthcheck` exit codes and port handling.
 
-The Docker build runs `go test ./...` and `go vet ./...` before producing the image.
+## Validation record (2026-11-30)
 
+The module targets Go 1.27 and the Dockerfile pins Go 1.27.4. The only Go toolchain available in this pass was Go 1.23.2, so Go validation used a scratch copy with only its `go.mod` directive lowered to `go 1.23`; the repository's `go.mod` remains `go 1.27` and the production source and tests were unchanged.
+
+- `gofmt -l`, `go test -count=1`, `go vet`, `go test -race -count=1`, `go test -cover -count=1`, native amd64 `go build`, and Linux arm64 cross-build pass. Statement coverage is 87.4%.
+- `sh -n entrypoint.sh` and `busybox sh -n entrypoint.sh` pass. The Compose and GitHub Actions YAML files parse, and `dnscrypt-proxy.toml` parses with the expected empty public listener list and loopback DoH listener.
+- `FuzzParseDNSMessage` completed a 5-second, single-worker smoke run (52,278 executions) without a failure. This is not an exhaustive fuzz campaign.
+- `BenchmarkReadDNSQueryGET` measured 83.58–84.42 ns/op, 32 B/op and one allocation per operation across three runs on this sandbox. This microbenchmark is not a throughput claim.
+
+Not run: Go 1.27.4 validation, the Docker image build, ShellCheck, the real dnscrypt-proxy `-check` step, or live HaGeZi upstream queries. Docker and ShellCheck were unavailable in this environment.
 ## Repository keep-alive
 
-`.github/workflows/Keep-Alive.yml` runs daily (03:17 UTC) and on manual dispatch. It requests only the `contents: write` repository permission and pins `actions/checkout` to the immutable, signed `v7.0.1` release commit (`3d3c42e5aac5ba805825da76410c181273ba90b1`) rather than a moving major-version tag. `persist-credentials: true` is explicit because the later authenticated `git fetch` and `git push` commands need the checkout token; the action removes the persisted credentials after the job. The workflow fetches the selected branch before each attempt, resets the checkout to that remote tip, rewrites the tracked `keep-alive.txt` with a UTC timestamp, and creates a fresh commit with `[skip ci]`. If a competing commit lands between the fetch and push, the non-fast-forward push is rejected; the workflow then fetches the new remote tip, rebuilds its timestamp commit, and makes up to three push attempts total (the initial attempt plus at most two retries). Rebuilding the small keep-alive commit instead of rebasing it also avoids a rebase conflict when another commit changes `keep-alive.txt` itself. Persistent authentication/network failures or repository rules that prohibit this workflow's direct push still fail the job and remain visible. In particular, branch protection or rulesets that require a pull request, require signed commits, or do not permit the GitHub Actions token to update the branch must be configured to allow this workflow, or the workflow must be changed to use a pull-request flow. Manual dispatch must target a branch, not a tag. The file is tracked (it is not in `.gitignore`) and is excluded from the Docker build context by `.dockerignore`.
+`.github/workflows/Keep-Alive.yml` runs daily at 03:17 UTC and on manual dispatch, with only `contents: write`. It pins `actions/checkout` to the immutable release commit `3d3c42e5aac5ba805825da76410c181273ba90b1` (v7.0.1) and keeps `persist-credentials: true`, which the later authenticated fetch and push need. Each attempt fetches the branch tip, rewrites `keep-alive.txt` with a UTC timestamp, and commits with `[skip ci]`. A rejected push triggers a fresh fetch and rebuild, for up to three attempts in total. Rebuilding the commit avoids rebase conflicts when another commit touches the same file. Branch protection that requires pull requests or signed commits, or that blocks the Actions token from pushing, must be configured to allow this workflow, or the workflow must change to a pull-request flow. Manual dispatch must target a branch, not a tag. `keep-alive.txt` is tracked and excluded from the Docker build context.
 
 ## Changelog
 

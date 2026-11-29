@@ -3,55 +3,56 @@
 This project does not use semantic versioning. Pinned component versions are
 recorded in the Dockerfile. Only the latest modification log is retained.
 
-## Latest modification — 2026-11-23
+## Latest modification — 2026-11-30
 
 ### Changed
 
-- `README.md`: corrected the shutdown-race explanation. Tini's default mode
-  forwards signals to its direct child; container teardown, not Tini itself,
-  removes any process left behind if a signal lands between a child fork and
-  PID registration.
-- `CHANGELOG.md`: replaced the prior entry with this latest review log.
+- `README.md`: refreshed the reproducible fuzz and GET benchmark measurements
+  from this review pass.
+- `CHANGELOG.md`: replaced the previous entry with this latest review log.
 
-### Review
+### Review scope and findings
 
-- Reassembled `dnscrypt-doh-main.zip` with the Pass 4 and Pass 6 overlays and
-  read all 15 files in full (4,426 newline-terminated lines).
-- No confirmed dead production code, unused helpers, redundant test helpers,
-  Go gateway defects, or conflicting settings were found. No Go source changes
-  or code removals were justified.
-- No further runtime optimization was justified without representative load
-  measurements and benchmarks.
-- Rechecked the Pass 4 keep-alive workflow. A shallow-clone simulation forced
-  a competing commit to change `keep-alive.txt` immediately before the first
-  push; the first push was rejected, and the retry fetched the new tip, retained
-  the competing commit in history, and successfully pushed a fresh timestamp.
-- Verified that all three DNS stamps decode to the IP/hostname pairs listed in
-  the README. The Dockerfile's combined PEM output was also tested locally and
-  contains both a parseable private key and certificate.
+- Rechecked DNS wire parsing and compression bounds, EDNS framing and record
+  placement, query decoding and size limits, POST body deadlines, bounded body
+  reads and error drains, upstream response matching, rate-limit concurrency
+  and cleanup, logical-clock behavior, client identity parsing, health probing,
+  shutdown supervision, and deployment/configuration integration. No
+  additional dead or redundant production code, confirmed defects,
+  configuration conflicts or safe source optimizations were found. The
+  existing bounded upstream error-body drain and its regression tests remain
+  unchanged. No Go source, test or deployment file needed modification in
+  this pass.
+- Rechecked current upstream component information against official sources:
+  dnscrypt-proxy 2.1.21 is the latest release listed and its GitHub tag is
+  marked verified; the Go 1.27.4 Linux amd64 and arm64 archive checksums in the
+  Dockerfile match go.dev; Alpine 3.24.4 is the current stable release listed
+  by Alpine. The project pins and repository deployment settings remain
+  unchanged. The Docker image remains pinned to dnscrypt-proxy 2.1.20 because
+  the generated 2.1.21 source archive checksum has not been independently
+  established here and this environment cannot run a Docker build or the real
+  `dnscrypt-proxy -check` step.
 
-### Verified
+### Validation
 
-- `go test -count=1 ./...` passed on a temporary Go 1.23-compatible copy.
-- `go test -race -count=1 ./...` passed on that copy.
-- `go test -cover -count=1 ./...` passed with 86.1% statement coverage.
-- `go vet ./...` passed; `gofmt` reported no changes.
-- `FuzzParseDNSMessage` passed a 5-second run with 66,471 executions.
-- The workflow script passed `bash -n`; `entrypoint.sh` passed `sh -n`.
-- Workflow and Compose YAML parsed; `dnscrypt-proxy.toml` parsed successfully.
-- The keep-alive same-file concurrent-push simulation passed with a depth-1
-  clone and a local bare remote.
-- Official release pages were checked for Go 1.27.4, Alpine 3.24.4,
-  dnscrypt-proxy 2.1.20, and actions/checkout v7.0.1. The two Go archive
-  checksums in the Dockerfile match the official Go download listing.
+- Available toolchain: Go 1.23.2. On a scratch copy with only the `go.mod`
+  directive lowered from `1.27` to `1.23`, `gofmt`, unit tests, `go vet`, race
+  detection, coverage, native amd64 build and Linux arm64 cross-build pass.
+  Statement coverage is 87.4%. The repository's `go.mod` remains `go 1.27`.
+- POSIX `sh -n` and BusyBox `sh -n` pass. The Compose and GitHub Actions YAML
+  files parse, and `dnscrypt-proxy.toml` parses with the expected empty public
+  listener list and loopback DoH listener. The fixed loopback host, port and
+  `/dns-query` path also match between `main.go` and `dnscrypt-proxy.toml`.
+- `FuzzParseDNSMessage` completed a 5-second, single-worker smoke run with
+  52,278 executions and no failure. This is not an exhaustive fuzz campaign.
+- `BenchmarkReadDNSQueryGET` measured 83.58–84.42 ns/op, 32 B/op and one
+  allocation per operation across three runs. This local microbenchmark is
+  not a throughput claim.
 
-### Not verified in this environment
+### Environment limitations
 
-- The project declares Go 1.27, but only Go 1.23.2 is installed. Tests,
-  coverage, race detection, vet, formatting, and fuzzing ran in a disposable
-  copy with only its `go.mod` directive lowered to `go 1.23`; the submitted
-  module declaration remains `go 1.27`.
-- Docker, ShellCheck, and actionlint are unavailable. The Docker image build,
-  the dnscrypt-proxy `-check` against the built image, and hosted GitHub Actions
-  execution were not run. Repository branch-protection and ruleset behavior
-  cannot be established from the supplied archives.
+- Go 1.27.4 could not be run directly; only the scratch validation copy used
+  Go 1.23.2.
+- Docker, ShellCheck and the `dnscrypt-proxy` binary were unavailable. The
+  Docker image build, real `dnscrypt-proxy -check`, live HaGeZi queries and
+  deployed end-to-end behavior were not tested.

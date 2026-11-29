@@ -338,7 +338,6 @@ type server struct {
 	rate         *rateLimiter
 	sem          chan struct{}
 	maxBody      int64
-	maxEncoded   int
 	trustProxy   bool
 	// rateDesc is the root endpoint's rate-limit line, formatted once at
 	// startup so GET / does not run fmt.Sprintf on every request.
@@ -486,19 +485,45 @@ func isDNSMessageContentType(v string) bool {
 // drainBoundedBody consumes a small upstream error response so the loopback
 // HTTP connection can be reused. It reads at most limit+1 bytes: if the body
 // exceeds the cap, the caller closes it and net/http discards that connection
-// rather than allowing an unbounded error-body read.
-func drainBoundedBody(r io.Reader, limit int64) {
-	_, _ = io.Copy(io.Discard, io.LimitReader(r, limit+1))
+// rather than allowing an unbounded error-body read. Repeated empty reads are
+// bounded too, so a nonconforming reader cannot stall the handler indefinitely.
+func drainBoundedBody(r io.Reader, limit int64) error {
+	var buf [4096]byte
+	remaining := limit + 1
+	emptyReads := 0
+	for remaining > 0 {
+		readSize := min(int64(len(buf)), remaining)
+		n, err := r.Read(buf[:int(readSize)])
+		if n > 0 {
+			remaining -= int64(n)
+			emptyReads = 0
+		}
+		if err != nil {
+			if err == io.EOF {
+				return nil
+			}
+			return err
+		}
+		if n == 0 {
+			emptyReads++
+			if emptyReads >= maxReadNoProgress {
+				return io.ErrNoProgress
+			}
+		}
+	}
+	return nil
 }
 
 // drainUpstreamErrorBody avoids spending the full read budget on a response
 // whose Content-Length already proves it cannot be fully drained within the
 // configured cap. Closing that response will discard its connection anyway.
-func drainUpstreamErrorBody(resp *http.Response, limit int64) {
+// Otherwise it returns read errors so the caller can preserve the upstream
+// timeout contract even while draining an error response.
+func drainUpstreamErrorBody(resp *http.Response, limit int64) error {
 	if resp.ContentLength > limit {
-		return
+		return nil
 	}
-	drainBoundedBody(resp.Body, limit)
+	return drainBoundedBody(resp.Body, limit)
 }
 
 // dnsNameEnd validates a DNS name, including compression pointers, and returns
@@ -759,13 +784,15 @@ func dnsQuestionEqual(a []byte, aEnd int, b []byte, bEnd int) bool {
 }
 
 // readLimited reads at most limit bytes from r and reports whether the source
-// held more than that. sizeHint (a Content-Length, or <= 0 when unknown)
-// pre-sizes the buffer to the advertised length plus one spare byte. The spare
-// byte lets the loop observe io.EOF without growing, so a body that matches its
-// Content-Length is read to EOF in a single allocation. A missing or oversized
-// hint starts at min(512, limit+1) bytes and doubles, never past limit+1, so a
-// lying hint or a small limit cannot cause an oversized allocation. Repeated
-// zero-byte reads without an error are bounded by maxReadNoProgress.
+// held more than that. sizeHint is a Content-Length, or a negative value when
+// unknown; it pre-sizes the buffer to the advertised length plus one spare byte.
+// The spare byte lets the loop observe io.EOF without growing, so a body that
+// matches its Content-Length is read to EOF in a single allocation. A known
+// zero-length body starts with only that one-byte sentinel. A missing or
+// oversized hint starts at min(512, limit+1) bytes and doubles, never past
+// limit+1, so lying hints or small limits cannot cause oversized allocations.
+// Repeated zero-byte reads without an error are bounded by
+// maxReadNoProgress.
 //
 // The loop reads directly instead of using bytes.Buffer.ReadFrom: ReadFrom
 // demands 512 free bytes before every read, so it reallocated even when the
@@ -773,7 +800,10 @@ func dnsQuestionEqual(a []byte, aEnd int, b []byte, bEnd int) bool {
 func readLimited(r io.Reader, limit, sizeHint int64) (data []byte, tooLarge bool, err error) {
 	maxRead := limit + 1
 	capacity := min(int64(512), maxRead)
-	if sizeHint > 0 && sizeHint <= limit {
+	if sizeHint >= 0 && sizeHint <= limit {
+		// Zero is a known empty body for HTTP requests and responses, not an
+		// unknown-length hint. Keep one spare byte so Read can observe EOF (or
+		// detect a lying zero-length hint) without a 512-byte initial buffer.
 		capacity = sizeHint + 1
 	}
 	buf := make([]byte, 0, capacity)
@@ -818,6 +848,26 @@ func readLimited(r io.Reader, limit, sizeHint int64) (data []byte, tooLarge bool
 	return buf, false, nil
 }
 
+// plainDNSParam returns the value of a query made of exactly one "dns="
+// parameter whose value uses only base64url characters. Such a value needs no
+// percent-decoding, and url.ParseQuery would return it unchanged, so the common
+// GET form skips the map allocation. Any other shape reports false and the
+// caller falls back to url.ParseQuery, which keeps every rejection unchanged.
+func plainDNSParam(rawQuery string) (string, bool) {
+	const prefix = "dns="
+	if len(rawQuery) <= len(prefix) || rawQuery[:len(prefix)] != prefix {
+		return "", false
+	}
+	v := rawQuery[len(prefix):]
+	for i := 0; i < len(v); i++ {
+		c := v[i]
+		if !(c >= 'A' && c <= 'Z' || c >= 'a' && c <= 'z' || c >= '0' && c <= '9' || c == '-' || c == '_') {
+			return "", false
+		}
+	}
+	return v, true
+}
+
 // dnsQueryEncoding decodes the GET dns parameter: RFC 4648 base64url without
 // padding, in strict mode. The default decoder ignores the unused padding bits
 // of the final character, so a non-canonical spelling decoded to the same DNS
@@ -828,11 +878,13 @@ var dnsQueryEncoding = base64.RawURLEncoding.Strict()
 // readDNSQuery extracts and validates the DNS wire message from a DoH
 // request, returning the message along with qEnd, the offset just past its
 // question section, so the caller can compare question sections without a
-// second parse. maxEncoded must be base64.RawURLEncoding.EncodedLen(maxBody):
-// that is what bounds the decoded size of a GET query. The absolute
-// defaultMaxGetQuerySize ceiling is applied independently. The status return
-// is a non-zero HTTP status code on failure.
-func readDNSQuery(r *http.Request, maxBody int64, maxEncoded int) ([]byte, int, int, bool) {
+// second parse. The encoded ceiling is base64.RawURLEncoding.EncodedLen(maxBody),
+// which bounds the decoded size of a GET query; it is derived here rather than
+// passed in, so it cannot drift from maxBody. The absolute defaultMaxGetQuerySize
+// ceiling is applied independently. The status return is a non-zero HTTP status
+// code on failure.
+func readDNSQuery(r *http.Request, maxBody int64) ([]byte, int, int, bool) {
+	maxEncoded := base64.RawURLEncoding.EncodedLen(int(maxBody))
 	var msg []byte
 	// bodyConsumed is true only when a POST body reached EOF. The caller uses
 	// this to decide whether it is safe to clear the short connection read
@@ -864,22 +916,27 @@ func readDNSQuery(r *http.Request, maxBody int64, maxEncoded int) ([]byte, int, 
 		if len(rawQuery) > maxGetQueryFastFail && !strings.Contains(rawQuery, "&") {
 			return nil, 0, http.StatusRequestURITooLong, false
 		}
-		values, err := url.ParseQuery(rawQuery)
-		if err != nil {
-			return nil, 0, http.StatusBadRequest, false
+		encoded, plain := plainDNSParam(rawQuery)
+		if !plain {
+			values, err := url.ParseQuery(rawQuery)
+			if err != nil {
+				return nil, 0, http.StatusBadRequest, false
+			}
+			dnsValues := values["dns"]
+			if len(dnsValues) != 1 || dnsValues[0] == "" {
+				return nil, 0, http.StatusBadRequest, false
+			}
+			encoded = dnsValues[0]
 		}
-		dnsValues := values["dns"]
-		if len(dnsValues) != 1 || dnsValues[0] == "" {
-			return nil, 0, http.StatusBadRequest, false
-		}
-		encoded := dnsValues[0]
 		if len(encoded) > maxEncoded || len(encoded) > defaultMaxGetQuerySize {
 			return nil, 0, http.StatusRequestURITooLong, false
 		}
 		// Go's base64 decoder ignores CR and LF, but raw base64url values in
 		// RFC 8484 query parameters must not contain line breaks. Reject them
-		// before decoding so malformed input cannot be silently normalized.
-		if strings.ContainsAny(encoded, "\r\n") {
+		// before decoding so malformed input cannot be silently normalized. Only
+		// the fallback can carry them: plainDNSParam admits base64url characters
+		// alone, so the fast path needs no scan.
+		if !plain && strings.ContainsAny(encoded, "\r\n") {
 			return nil, 0, http.StatusBadRequest, false
 		}
 		// len(encoded) <= maxEncoded (= EncodedLen(maxBody)) already bounds the
@@ -1036,6 +1093,17 @@ func boundUnreadRequestBody(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+// writeUpstreamFailure answers a failed upstream step. A deadline expiry is a
+// 504, the gateway's timeout contract; any other failure, including a nil err,
+// is a 502 carrying badGatewayMsg.
+func writeUpstreamFailure(w http.ResponseWriter, err error, badGatewayMsg string) {
+	if errors.Is(err, context.DeadlineExceeded) {
+		writeError(w, http.StatusGatewayTimeout, "dns upstream timeout")
+		return
+	}
+	writeError(w, http.StatusBadGateway, badGatewayMsg)
+}
+
 // doh handles requests for the configured DoH path only. ServeHTTP dispatches
 // matching paths here, and validateDoHPath keeps the reserved /health and /
 // paths free, so no additional path check is needed inside the handler.
@@ -1085,7 +1153,7 @@ func (s *server) doh(w http.ResponseWriter, r *http.Request) {
 	// unread under the same bounded-cleanup deadline.
 	boundUnreadRequestBody(w, r)
 
-	query, qEnd, status, bodyConsumed := readDNSQuery(r, s.maxBody, s.maxEncoded)
+	query, qEnd, status, bodyConsumed := readDNSQuery(r, s.maxBody)
 	// bodyConsumed is only ever set for POST, so it alone identifies a body
 	// that reached EOF.
 	if bodyConsumed {
@@ -1125,11 +1193,7 @@ func (s *server) doh(w http.ResponseWriter, r *http.Request) {
 
 	resp, err := s.client.Do(uReq)
 	if err != nil {
-		if errors.Is(err, context.DeadlineExceeded) {
-			writeError(w, http.StatusGatewayTimeout, "dns upstream timeout")
-			return
-		}
-		writeError(w, http.StatusBadGateway, "dns upstream unavailable")
+		writeUpstreamFailure(w, err, "dns upstream unavailable")
 		return
 	}
 	defer resp.Body.Close()
@@ -1138,13 +1202,11 @@ func (s *server) doh(w http.ResponseWriter, r *http.Request) {
 	// codes for valid DNS responses, but this gateway deliberately requires
 	// exactly 200 from its fixed local dnscrypt-proxy integration.
 	if resp.StatusCode != http.StatusOK {
-		drainUpstreamErrorBody(resp, s.maxBody)
-		writeError(w, http.StatusBadGateway, "dns upstream returned an invalid HTTP status")
+		writeUpstreamFailure(w, drainUpstreamErrorBody(resp, s.maxBody), "dns upstream returned an invalid HTTP status")
 		return
 	}
 	if !isDNSMessageContentType(resp.Header.Get("Content-Type")) {
-		drainUpstreamErrorBody(resp, s.maxBody)
-		writeError(w, http.StatusBadGateway, "dns upstream returned an invalid content type")
+		writeUpstreamFailure(w, drainUpstreamErrorBody(resp, s.maxBody), "dns upstream returned an invalid content type")
 		return
 	}
 	if resp.ContentLength > s.maxBody {
@@ -1152,14 +1214,10 @@ func (s *server) doh(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// The per-request deadline also covers the body read.
 	body, tooLarge, err := readLimited(resp.Body, s.maxBody, resp.ContentLength)
 	if err != nil {
-		// The per-request deadline also covers the body read.
-		if errors.Is(err, context.DeadlineExceeded) {
-			writeError(w, http.StatusGatewayTimeout, "dns upstream timeout")
-			return
-		}
-		writeError(w, http.StatusBadGateway, "invalid DNS response from upstream")
+		writeUpstreamFailure(w, err, "invalid DNS response from upstream")
 		return
 	}
 	if tooLarge {
@@ -1330,7 +1388,6 @@ func main() {
 		rate:         newRateLimiter(rateLimit, rateWindow, maxClients),
 		sem:          make(chan struct{}, concLimit),
 		maxBody:      int64(maxBody),
-		maxEncoded:   base64.RawURLEncoding.EncodedLen(maxBody),
 		trustProxy:   trustProxy,
 		rateDesc:     rateDescription(rateLimit, rateWindow),
 		started:      time.Now(),

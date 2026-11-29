@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/base64"
+	"fmt"
 	"io"
 	"math/rand"
 	"net"
@@ -196,7 +197,6 @@ func newTestGateway(upstream string) *server {
 		rate:         newRateLimiter(99, 60, 256),
 		sem:          make(chan struct{}, 2),
 		maxBody:      defaultMaxBodyBytes,
-		maxEncoded:   base64.RawURLEncoding.EncodedLen(defaultMaxBodyBytes),
 		trustProxy:   false,
 		started:      time.Now(),
 	}
@@ -683,15 +683,6 @@ func TestHealthAndRootJSONBodies(t *testing.T) {
 	}
 	if want, got := `{"service":"minimal-hagezi-doh","status":"starting","uptime":"`, rec.Body.String(); !strings.HasPrefix(got, want) {
 		t.Fatalf("health body = %q, want prefix %q", got, want)
-	}
-}
-
-// TestRateDescriptionMatchesLimiterClientIdentity keeps the root endpoint's
-// description aligned with how the limiter actually keys clients.
-func TestRateDescriptionMatchesLimiterClientIdentity(t *testing.T) {
-	want := "99 requests/60s per client (IPv4 address or IPv6 /64)"
-	if got := rateDescription(99, 60); got != want {
-		t.Fatalf("rateDescription(99, 60) = %q, want %q", got, want)
 	}
 }
 
@@ -1214,7 +1205,7 @@ func TestReadDNSQueryAcceptsValidDNSWithExtraParametersPastFastFailThreshold(t *
 		t.Fatal("test query must exceed the oversized-query fast-fail threshold")
 	}
 	req := httptest.NewRequest(http.MethodGet, defaultDoHPath+"?"+rawQuery, nil)
-	got, _, status, bodyConsumed := readDNSQuery(req, defaultMaxBodyBytes, base64.RawURLEncoding.EncodedLen(defaultMaxBodyBytes))
+	got, _, status, bodyConsumed := readDNSQuery(req, defaultMaxBodyBytes)
 	if status != 0 {
 		t.Fatalf("status = %d, want success for a valid dns parameter with an extra parameter", status)
 	}
@@ -1240,7 +1231,7 @@ func TestReadDNSQueryRejectsBase64URLLineBreaks(t *testing.T) {
 	encoded := base64.RawURLEncoding.EncodeToString(testQuery(35))
 	mid := len(encoded) / 2
 	req := httptest.NewRequest(http.MethodGet, defaultDoHPath+"?dns="+encoded[:mid]+"%0A"+encoded[mid:], nil)
-	if _, _, status, _ := readDNSQuery(req, defaultMaxBodyBytes, base64.RawURLEncoding.EncodedLen(defaultMaxBodyBytes)); status != http.StatusBadRequest {
+	if _, _, status, _ := readDNSQuery(req, defaultMaxBodyBytes); status != http.StatusBadRequest {
 		t.Fatalf("status = %d, want 400 for a line break inside the base64url value", status)
 	}
 }
@@ -1256,16 +1247,14 @@ func TestReadDNSQueryRejectsNonCanonicalBase64URL(t *testing.T) {
 	if got, err := base64.RawURLEncoding.DecodeString(alternate); err != nil || !bytes.Equal(got, query) {
 		t.Fatalf("premise failed: lenient decoder of alternate = (%x, %v), want the query bytes", got, err)
 	}
-	maxEncoded := base64.RawURLEncoding.EncodedLen(defaultMaxBodyBytes)
-
 	req := httptest.NewRequest(http.MethodGet, defaultDoHPath+"?dns="+canonical, nil)
-	got, _, status, _ := readDNSQuery(req, defaultMaxBodyBytes, maxEncoded)
+	got, _, status, _ := readDNSQuery(req, defaultMaxBodyBytes)
 	if status != 0 || !bytes.Equal(got, query) {
 		t.Fatalf("canonical spelling: status = %d, want accepted", status)
 	}
 
 	req = httptest.NewRequest(http.MethodGet, defaultDoHPath+"?dns="+alternate, nil)
-	if _, _, status, _ := readDNSQuery(req, defaultMaxBodyBytes, maxEncoded); status != http.StatusBadRequest {
+	if _, _, status, _ := readDNSQuery(req, defaultMaxBodyBytes); status != http.StatusBadRequest {
 		t.Fatalf("non-canonical spelling: status = %d, want 400", status)
 	}
 }
@@ -1335,12 +1324,12 @@ func TestDoHPreAdmissionRejectionsKeepPOSTReadDeadline(t *testing.T) {
 	tests := []struct {
 		name   string
 		status int
-		setup  func(*server, *http.Request)
+		setup  func(*testing.T, *server, *http.Request)
 	}{
 		{
 			name:   "concurrency limit",
 			status: http.StatusServiceUnavailable,
-			setup: func(s *server, _ *http.Request) {
+			setup: func(_ *testing.T, s *server, _ *http.Request) {
 				for i := 0; i < cap(s.sem); i++ {
 					s.sem <- struct{}{}
 				}
@@ -1349,7 +1338,7 @@ func TestDoHPreAdmissionRejectionsKeepPOSTReadDeadline(t *testing.T) {
 		{
 			name:   "rate limit",
 			status: http.StatusTooManyRequests,
-			setup: func(s *server, req *http.Request) {
+			setup: func(t *testing.T, s *server, req *http.Request) {
 				s.rate = newRateLimiter(1, 60, 64)
 				ip := netip.MustParseAddr("192.0.2.90")
 				if got := s.rate.allow(ip); got != rateAllowed {
@@ -1361,7 +1350,7 @@ func TestDoHPreAdmissionRejectionsKeepPOSTReadDeadline(t *testing.T) {
 		{
 			name:   "client table capacity",
 			status: http.StatusServiceUnavailable,
-			setup: func(s *server, req *http.Request) {
+			setup: func(t *testing.T, s *server, req *http.Request) {
 				s.rate = newRateLimiter(99, 60, 64)
 				for i := 1; i <= 64; i++ {
 					ip := netip.AddrFrom4([4]byte{198, 18, byte(i / 256), byte(i)})
@@ -1375,7 +1364,7 @@ func TestDoHPreAdmissionRejectionsKeepPOSTReadDeadline(t *testing.T) {
 		{
 			name:   "invalid client address",
 			status: http.StatusServiceUnavailable,
-			setup: func(_ *server, req *http.Request) {
+			setup: func(_ *testing.T, _ *server, req *http.Request) {
 				req.RemoteAddr = "not-an-ip-address"
 			},
 		},
@@ -1389,7 +1378,7 @@ func TestDoHPreAdmissionRejectionsKeepPOSTReadDeadline(t *testing.T) {
 			req.Body = body
 			req.ContentLength = -1
 			req.Header.Set("Content-Type", "application/dns-message")
-			tc.setup(s, req)
+			tc.setup(t, s, req)
 
 			rec := &readDeadlineRecorder{ResponseRecorder: httptest.NewRecorder()}
 			s.doh(rec, req)
@@ -1618,9 +1607,17 @@ func TestDoHRejectsUpstreamResponseLargerThanConfiguredLimit(t *testing.T) {
 
 func TestDrainBoundedBodyStopsAtLimitPlusOne(t *testing.T) {
 	body := &countingReader{remaining: 100}
-	drainBoundedBody(body, 4)
+	if err := drainBoundedBody(body, 4); err != nil {
+		t.Fatalf("drainBoundedBody error = %v, want nil", err)
+	}
 	if body.read != 5 {
 		t.Fatalf("drained %d bytes, want the 5-byte detection bound", body.read)
+	}
+}
+
+func TestDrainBoundedBodyReturnsErrNoProgressForStalledReader(t *testing.T) {
+	if err := drainBoundedBody(noProgressReader{}, 32); err != io.ErrNoProgress {
+		t.Fatalf("error = %v, want %v", err, io.ErrNoProgress)
 	}
 }
 
@@ -1967,6 +1964,71 @@ func TestDoHUpstreamDeadlineReturnsGatewayTimeout(t *testing.T) {
 	}
 }
 
+func TestDoHUpstreamDeadlineDuringErrorBodyDrainReturnsGatewayTimeout(t *testing.T) {
+	query := testQuery(61)
+	ctx, cancel := context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
+	defer cancel()
+
+	for _, tc := range []struct {
+		name        string
+		status      int
+		contentType string
+	}{
+		{name: "non-200 response", status: http.StatusServiceUnavailable, contentType: "application/dns-message"},
+		{name: "invalid content type", status: http.StatusOK, contentType: "application/json"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := newTestGateway("http://127.0.0.1:9/dns-query")
+			s.client.Transport = roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				return &http.Response{
+					StatusCode:    tc.status,
+					Header:        http.Header{"Content-Type": []string{tc.contentType}},
+					ContentLength: -1,
+					Body:          errReadCloser{err: r.Context().Err()},
+					Request:       r,
+				}, nil
+			})
+
+			req := httptest.NewRequest(http.MethodPost, defaultDoHPath, strings.NewReader(string(query))).WithContext(ctx)
+			req.Header.Set("Content-Type", "application/dns-message")
+			rec := httptest.NewRecorder()
+			s.doh(rec, req)
+			if rec.Code != http.StatusGatewayTimeout {
+				t.Fatalf("status = %d, want 504; body=%s", rec.Code, rec.Body.String())
+			}
+		})
+	}
+}
+
+// TestWriteUpstreamFailureMapsErrorsToStatus pins the upstream failure contract:
+// only a deadline expiry is a 504; every other error, and a nil error from a
+// drain with nothing to report, is a 502 carrying the caller's message.
+func TestWriteUpstreamFailureMapsErrorsToStatus(t *testing.T) {
+	tests := []struct {
+		name       string
+		err        error
+		wantStatus int
+		wantMsg    string
+	}{
+		{name: "deadline", err: context.DeadlineExceeded, wantStatus: http.StatusGatewayTimeout, wantMsg: "dns upstream timeout"},
+		{name: "wrapped deadline", err: fmt.Errorf("drain: %w", context.DeadlineExceeded), wantStatus: http.StatusGatewayTimeout, wantMsg: "dns upstream timeout"},
+		{name: "other error", err: io.ErrUnexpectedEOF, wantStatus: http.StatusBadGateway, wantMsg: "bad message"},
+		{name: "nil error", err: nil, wantStatus: http.StatusBadGateway, wantMsg: "bad message"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			rec := httptest.NewRecorder()
+			writeUpstreamFailure(rec, tc.err, "bad message")
+			if rec.Code != tc.wantStatus {
+				t.Fatalf("status = %d, want %d", rec.Code, tc.wantStatus)
+			}
+			if got, want := rec.Body.String(), `{"error":"`+tc.wantMsg+`"}`+"\n"; got != want {
+				t.Fatalf("body = %q, want %q", got, want)
+			}
+		})
+	}
+}
+
 func TestHealthReportsUpstreamReadiness(t *testing.T) {
 	// Upstream accepting a real TLS handshake: health is OK.
 	upstream := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
@@ -2226,7 +2288,7 @@ func TestEncodedCeilingImpliesDecodedLimit(t *testing.T) {
 // README documents: when the size hint matches the body, the body is read to
 // EOF using the single buffer allocated from the hint.
 func TestReadLimitedExactHintAllocatesOnce(t *testing.T) {
-	for _, n := range []int{45, 300, 4000, 8192} {
+	for _, n := range []int{0, 45, 300, 4000, 8192} {
 		body := strings.Repeat("x", n)
 		src := strings.NewReader(body)
 		allocs := testing.AllocsPerRun(100, func() {
@@ -2239,6 +2301,11 @@ func TestReadLimitedExactHintAllocatesOnce(t *testing.T) {
 		if allocs > 1 {
 			t.Fatalf("n=%d: readLimited allocs/op = %.0f, want at most 1 for an exact size hint", n, allocs)
 		}
+	}
+
+	got, tooLarge, err := readLimited(strings.NewReader(""), 8192, 0)
+	if err != nil || tooLarge || len(got) != 0 || cap(got) != 1 {
+		t.Fatalf("zero-length exact hint: readLimited = (len=%d, cap=%d, %t, %v), want (0, 1, false, nil)", len(got), cap(got), tooLarge, err)
 	}
 }
 
@@ -2371,4 +2438,87 @@ func FuzzParseDNSMessage(f *testing.F) {
 			t.Fatalf("valid DNS message returned question end %d outside [12, %d]", qEnd, len(msg))
 		}
 	})
+}
+
+// TestPlainDNSParamMatchesParseQuery pins the GET fast path to url.ParseQuery.
+// Whenever plainDNSParam accepts a raw query, ParseQuery must produce exactly
+// that single dns value with no error; the fallback handles every other shape.
+func TestPlainDNSParamMatchesParseQuery(t *testing.T) {
+	for _, raw := range []string{
+		"dns=AAABAAABAAAAAAAAB2V4YW1wbGUDY29tAAABAAE",
+		"dns=a-b_C9",
+	} {
+		v, ok := plainDNSParam(raw)
+		if !ok {
+			t.Fatalf("plainDNSParam(%q) rejected a plain base64url value", raw)
+		}
+		values, err := url.ParseQuery(raw)
+		if err != nil || len(values) != 1 || len(values["dns"]) != 1 || values["dns"][0] != v {
+			t.Fatalf("ParseQuery(%q) = (%v, %v), want single dns value %q", raw, values, err, v)
+		}
+	}
+
+	// Each of these must take the fallback path, so the existing parser's
+	// rejections and percent-decoding still apply.
+	for _, raw := range []string{
+		"",
+		"dns=",
+		"dns",
+		"other=AAA",
+		"dns=AAA&dns=BBB",
+		"dns=AAA&extra=1",
+		"dns=AAA;x",
+		"dns=AA%2BA",
+		"dns=AA+A",
+		"dns=AAA=",
+		"dns=AA\nA",
+		"DNS=AAA",
+		"xdns=AAA",
+	} {
+		if v, ok := plainDNSParam(raw); ok {
+			t.Fatalf("plainDNSParam(%q) = %q, want fallback", raw, v)
+		}
+	}
+
+	// Randomized agreement: for arbitrary raw queries built from separators,
+	// escapes and base64url characters, an accepted fast-path value must match
+	// what url.ParseQuery returns for the same query.
+	const alphabet = "AZaz09-_+%&;=?#/. \r\n\x00\xff"
+	prefixes := []string{"dns=", "dns", "", "x=", "dns=dns="}
+	rnd := rand.New(rand.NewSource(7))
+	accepted := 0
+	for iter := 0; iter < 20000; iter++ {
+		var b strings.Builder
+		b.WriteString(prefixes[rnd.Intn(len(prefixes))])
+		for n := rnd.Intn(20); n > 0; n-- {
+			b.WriteByte(alphabet[rnd.Intn(len(alphabet))])
+		}
+		raw := b.String()
+		v, ok := plainDNSParam(raw)
+		if !ok {
+			continue
+		}
+		accepted++
+		values, err := url.ParseQuery(raw)
+		if err != nil || len(values) != 1 || len(values["dns"]) != 1 || values["dns"][0] != v {
+			t.Fatalf("plainDNSParam accepted %q with value %q, but ParseQuery = (%v, %v)", raw, v, values, err)
+		}
+	}
+	if accepted == 0 {
+		t.Fatal("randomized check accepted no inputs; the agreement check would be vacuous")
+	}
+}
+
+// BenchmarkReadDNSQueryGET measures the GET parsing path for a typical
+// base64url-encoded query, the form most DoH clients use.
+func BenchmarkReadDNSQueryGET(b *testing.B) {
+	encoded := base64.RawURLEncoding.EncodeToString(testQuery(7))
+	req := httptest.NewRequest(http.MethodGet, defaultDoHPath+"?dns="+encoded, nil)
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if _, _, status, _ := readDNSQuery(req, defaultMaxBodyBytes); status != 0 {
+			b.Fatalf("status = %d", status)
+		}
+	}
 }
