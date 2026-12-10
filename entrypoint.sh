@@ -46,7 +46,10 @@ child_running() {
   esac
   [ -r "/proc/$1/stat" ] || return 1
   process_stat=
-  read -r process_stat < "/proc/$1/stat" || return 1
+  # read returns non-zero at EOF when the final line has no newline, yet it
+  # still fills the variable. Accept that partial line rather than reporting a
+  # live child as stopped, which would shut the whole container down.
+  read -r process_stat < "/proc/$1/stat" || [ -n "$process_stat" ] || return 1
   # The comm field is parenthesized and may contain spaces; strip through its
   # final ") " delimiter so the first remaining field is the process state.
   process_stat=${process_stat##*) }

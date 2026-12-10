@@ -51,11 +51,33 @@ const (
 	maxClientEntries        = 32768
 	maxDNSNameBytes         = 255
 	maxDNSRecords           = 4096
+	dnsTypeNS               = 2
+	dnsTypeMD               = 3
+	dnsTypeMF               = 4
+	dnsTypeCNAME            = 5
+	dnsTypeSOA              = 6
+	dnsTypeMB               = 7
+	dnsTypeMG               = 8
+	dnsTypeMR               = 9
+	dnsTypePTR              = 12
+	dnsTypeMINFO            = 14
+	dnsTypeMX               = 15
+	dnsTypeRP               = 17
+	dnsTypeAFSDB            = 18
+	dnsTypeRT               = 21
 	dnsTypeSIG              = 24
+	dnsTypeNXT              = 30
+	dnsTypeSRV              = 33
+	dnsTypeNAPTR            = 35
+	dnsTypePX               = 26
+	dnsTypeKX               = 36
 	dnsTypeOPT              = 41
 	dnsTypeTSIG             = 250
 	dnsOpcodeMask           = 0x7800
 	shardCount              = 64
+	dnsOffsetBlocked        = 1
+	dnsOffsetNameBoundary   = 2
+	dnsOffsetNameData       = 3
 	upstreamTimeout         = 6 * time.Second
 	requestReadTimeout      = 7 * time.Second
 	bodyReadTimeout         = 2 * time.Second
@@ -405,14 +427,32 @@ func parseClientIPValue(value string) (netip.Addr, bool) {
 	return ip.Unmap().WithZone(""), true
 }
 
+// parseForwardedIPValue accepts an IP literal, or an IP:port value when the
+// trusted proxy is configured to preserve the source port in X-Forwarded-For.
+func parseForwardedIPValue(value string) (netip.Addr, bool) {
+	if ip, ok := parseClientIPValue(value); ok {
+		return ip, true
+	}
+	addrPort, err := netip.ParseAddrPort(strings.TrimSpace(value))
+	if err != nil {
+		return netip.Addr{}, false
+	}
+	return addrPort.Addr().Unmap().WithZone(""), true
+}
+
 func parseClientIP(r *http.Request, trustProxy bool) netip.Addr {
 	if trustProxy {
-		if ip, ok := parseClientIPValue(r.Header.Get("CF-Connecting-IP")); ok {
-			return ip
-		}
-		if h := r.Header.Get("X-Forwarded-For"); h != "" {
-			first, _, _ := strings.Cut(h, ",")
-			if ip, ok := parseClientIPValue(first); ok {
+		// A trusted edge commonly appends the peer address to X-Forwarded-For.
+		// Only the rightmost value is trustworthy in that model: the left side
+		// can contain values supplied by the caller. Ignore CF-Connecting-IP,
+		// which is not guaranteed to be overwritten by every ingress proxy.
+		values := r.Header.Values("X-Forwarded-For")
+		if len(values) > 0 {
+			last := strings.TrimSpace(values[len(values)-1])
+			if comma := strings.LastIndexByte(last, ','); comma >= 0 {
+				last = strings.TrimSpace(last[comma+1:])
+			}
+			if ip, ok := parseForwardedIPValue(last); ok {
 				return ip
 			}
 		}
@@ -530,13 +570,13 @@ func drainUpstreamErrorBody(resp *http.Response, limit int64) error {
 // the offset just past the name as it appears at the containing offset (the
 // position after the first pointer when the name jumps).
 //
-// A name may follow at most one compression pointer. Its target must be an
-// earlier, non-root label-length octet, and the target name must terminate
-// before the pointer itself. Rejecting terminators, other pointers, and target
-// labels that overlap the pointer avoids nested/overlapping chains and bounds
-// the expanded-name traversal. The expanded name length is capped at
-// maxDNSNameBytes.
-func dnsNameEnd(msg []byte, offset int) (int, bool) {
+// A name may follow at most one compression pointer. In a response, the
+// pointer must target a recorded label boundary in a previously parsed name;
+// unknown and non-name RDATA bytes are never eligible targets. The complete
+// target name must end before the pointer itself. Rejecting nested pointers
+// and overlapping targets bounds the expanded-name traversal. The expanded
+// name length is capped at maxDNSNameBytes.
+func dnsNameEnd(msg []byte, offset int, offsetFlags []uint8) (int, bool) {
 	next := offset
 	jumped := false
 	// jumpLimit is only read after a pointer sets it (jumped is true), so it
@@ -548,6 +588,9 @@ func dnsNameEnd(msg []byte, offset int) (int, bool) {
 			return 0, false
 		}
 		labelLen := msg[offset]
+		if jumped && len(offsetFlags) != 0 && dnsOffsetState(offsetFlags, offset) != dnsOffsetNameBoundary {
+			return 0, false
+		}
 		switch {
 		case labelLen == 0:
 			nameLen++ // terminating root label
@@ -569,6 +612,12 @@ func dnsNameEnd(msg []byte, offset int) (int, bool) {
 			if pointer < 12 || pointer >= offset {
 				return 0, false
 			}
+			// Every earlier section byte has already been classified. A target
+			// must therefore be a label boundary recorded in a parsed name; zero
+			// (unclassified), fixed metadata, and non-name RDATA are all rejected.
+			if len(offsetFlags) != 0 && dnsOffsetState(offsetFlags, pointer) != dnsOffsetNameBoundary {
+				return 0, false
+			}
 			targetLabelLen := msg[pointer]
 			if targetLabelLen == 0 || targetLabelLen >= 0x40 {
 				return 0, false
@@ -583,6 +632,15 @@ func dnsNameEnd(msg []byte, offset int) (int, bool) {
 			labelEnd := offset + 1 + int(labelLen)
 			if labelEnd > len(msg) || (jumped && labelEnd > jumpLimit) {
 				return 0, false
+			}
+			// Label payload bytes must belong to the previously parsed name.
+			// This stops a target from borrowing bytes from adjacent RR fields.
+			if jumped && len(offsetFlags) != 0 {
+				for i := offset + 1; i < labelEnd; i++ {
+					if dnsOffsetState(offsetFlags, i) != dnsOffsetNameData {
+						return 0, false
+					}
+				}
 			}
 			nameLen += 1 + int(labelLen)
 			if nameLen > maxDNSNameBytes {
@@ -647,6 +705,171 @@ func validEDNSOptions(msg []byte, start, end int) bool {
 	return true
 }
 
+// dnsOffsetState and setDNSOffsetState pack four 2-bit offset states into each
+// byte. The states are unclassified (zero), blocked (fixed metadata or
+// non-name RDATA), name boundary (a label start or root terminator in a parsed
+// name), and name data (label payload or pointer bytes in a parsed name). Only
+// recorded name boundaries may be compression targets; the target's first
+// label must be non-zero, so root terminators are traversal ends, not targets.
+func dnsOffsetState(offsetFlags []uint8, offset int) uint8 {
+	return (offsetFlags[offset>>2] >> uint((offset&3)*2)) & 0x03
+}
+
+func setDNSOffsetState(offsetFlags []uint8, offset int, state uint8) {
+	index := offset >> 2
+	shift := uint((offset & 3) * 2)
+	mask := uint8(0x03 << shift)
+	offsetFlags[index] = (offsetFlags[index] &^ mask) | (state << shift)
+}
+
+// markParsedDNSName records the byte span and label-length octets of a name
+// that has already passed validation. A later compression pointer can then
+// distinguish a genuine label boundary from payload bytes that merely happen
+// to look like a standalone name.
+func markParsedDNSName(msg []byte, start, end int, offsetFlags []uint8) {
+	if len(offsetFlags) == 0 {
+		return
+	}
+	for i := start; i < end; i++ {
+		setDNSOffsetState(offsetFlags, i, dnsOffsetNameData)
+	}
+	for offset := start; offset < end; {
+		labelLen := msg[offset]
+		if labelLen == 0 {
+			setDNSOffsetState(offsetFlags, offset, dnsOffsetNameBoundary)
+			return
+		}
+		if labelLen&0xc0 != 0 {
+			return
+		}
+		setDNSOffsetState(offsetFlags, offset, dnsOffsetNameBoundary)
+		offset += 1 + int(labelLen)
+	}
+}
+
+// markDNSNonNameOffsets marks fixed fields whose contents cannot be a DNS
+// compression target, such as QTYPE/QCLASS and the fixed part of an RR.
+func markDNSNonNameOffsets(offsetFlags []uint8, start, end int) {
+	if len(offsetFlags) == 0 {
+		return
+	}
+	for i := start; i < end; i++ {
+		setDNSOffsetState(offsetFlags, i, dnsOffsetBlocked)
+	}
+}
+
+// markDNSRDataOffsets blocks RDATA by default, then marks only fields whose
+// RR wire format actually contains a compressible domain name. Unknown and
+// non-name RDATA (for example, TXT character-strings) never become compression
+// targets. Name-bearing fields are parsed in wire order so later names can
+// point to earlier names in the same RDATA, as well as to prior parsed names.
+func markDNSRDataOffsets(msg []byte, rtype uint16, start, end int, offsetFlags []uint8) bool {
+	markDNSNonNameOffsets(offsetFlags, start, end)
+	next := start
+	parseName := func() bool {
+		nameEnd, ok := dnsNameEnd(msg, next, offsetFlags)
+		if !ok || nameEnd > end {
+			return false
+		}
+		markParsedDNSName(msg, next, nameEnd, offsetFlags)
+		next = nameEnd
+		return true
+	}
+	parsePreference := func() bool {
+		if end-next < 2 {
+			return false
+		}
+		next += 2 // Preference/subtype fields are not compression targets.
+		return true
+	}
+	parseCharacterString := func() bool {
+		if next >= end {
+			return false
+		}
+		stringLen := int(msg[next])
+		next++
+		if stringLen > end-next {
+			return false
+		}
+		next += stringLen
+		return true
+	}
+
+	switch rtype {
+	case dnsTypeNS, dnsTypeMD, dnsTypeMF, dnsTypeCNAME,
+		dnsTypeMB, dnsTypeMG, dnsTypeMR, dnsTypePTR:
+		if !parseName() || next != end {
+			return false
+		}
+	case dnsTypeSOA:
+		if !parseName() || !parseName() || end-next != 20 {
+			return false
+		}
+	case dnsTypeMINFO, dnsTypeRP:
+		if !parseName() || !parseName() || next != end {
+			return false
+		}
+	case dnsTypeMX, dnsTypeAFSDB, dnsTypeRT:
+		if !parsePreference() || !parseName() || next != end {
+			return false
+		}
+	case dnsTypeKX:
+		// RFC 2230 explicitly prohibits compression in KX RDATA. Validate its
+		// preference and uncompressed exchanger name, but keep every byte blocked
+		// as a possible target for later compression pointers.
+		if !parsePreference() {
+			return false
+		}
+		nameEnd, ok := dnsNameEndUncompressed(msg, next)
+		if !ok || nameEnd != end {
+			return false
+		}
+	case dnsTypeSIG:
+		// RFC 3597 recommends accepting legacy compressed signer names in SIG
+		// records, although current senders must not create new compressed RDATA.
+		if end-next < 18 {
+			return false
+		}
+		next += 18 // Fixed SIG fields through Key Tag.
+		if !parseName() || next >= end {
+			return false
+		}
+	case dnsTypeNXT:
+		// NXT is obsolete; accept its legacy next-domain compression form.
+		if !parseName() || next >= end {
+			return false
+		}
+	case dnsTypeSRV:
+		// RFC 2782 prohibits compression, but RFC 3597 recommends that receivers
+		// accept legacy compressed SRV targets from pre-RFC-2782 implementations.
+		if end-next < 6 {
+			return false
+		}
+		next += 6 // Priority, weight, and port.
+		if !parseName() || next != end {
+			return false
+		}
+	case dnsTypeNAPTR:
+		// Parse the fixed order/preference and three character-strings before the
+		// replacement name; RFC 3597 recommends accepting legacy compression here.
+		if end-next < 4 {
+			return false
+		}
+		next += 4
+		if !parseCharacterString() || !parseCharacterString() || !parseCharacterString() || !parseName() || next != end {
+			return false
+		}
+	case dnsTypePX:
+		if !parsePreference() || !parseName() || !parseName() || next != end {
+			return false
+		}
+	default:
+		// Unknown or non-compressible RDATA stays blocked. The parser still
+		// validates the enclosing RR length without guessing at its schema.
+	}
+	return true
+}
+
 // parseDNSMessage validates the DNS message structure and also returns qEnd,
 // the offset just past the question section (QNAME + QTYPE + QCLASS). Callers
 // can slice msg[12:qEnd] to compare validated question sections without
@@ -677,6 +900,14 @@ func parseDNSMessage(msg []byte, wantResponse bool) (qEnd int, ok bool) {
 	if recordCount > maxDNSRecords {
 		return 0, false
 	}
+	// Only responses need compression-target tracking. Queries with records can
+	// contain only one root-owned OPT record, so their owner name cannot use a
+	// compression pointer. Pack four 2-bit offset states into each byte to keep
+	// the response-side validation map bounded to one quarter of the message.
+	var offsetFlags []uint8
+	if wantResponse && recordCount > 0 {
+		offsetFlags = make([]uint8, (len(msg)+3)/4)
+	}
 
 	// qdCount was required to be exactly one above, so parse the single
 	// uncompressed question directly instead of looping over a count that
@@ -686,21 +917,25 @@ func parseDNSMessage(msg []byte, wantResponse bool) (qEnd int, ok bool) {
 	if !nameOK || offset+4 > len(msg) {
 		return 0, false
 	}
-	offset += 4 // QTYPE + QCLASS
-	qEnd = offset
+	markParsedDNSName(msg, 12, offset, offsetFlags)
+	qEnd = offset + 4
+	markDNSNonNameOffsets(offsetFlags, offset, qEnd) // QTYPE + QCLASS
+	offset = qEnd
 
 	sections := [...]int{anCount, nsCount, arCount}
 	optSeen := false
 	for section, sectionCount := range sections {
 		for i := 0; i < sectionCount; i++ {
 			recordStart := offset
-			if offset, nameOK = dnsNameEnd(msg, offset); !nameOK || offset+10 > len(msg) {
+			if offset, nameOK = dnsNameEnd(msg, offset, offsetFlags); !nameOK || offset+10 > len(msg) {
 				return 0, false
 			}
 			ownerEnd := offset
+			markParsedDNSName(msg, recordStart, ownerEnd, offsetFlags)
 			rtype := binary.BigEndian.Uint16(msg[offset : offset+2])
 			rdataLen := int(binary.BigEndian.Uint16(msg[offset+8 : offset+10]))
 			rdataStart := offset + 10
+			markDNSNonNameOffsets(offsetFlags, ownerEnd, rdataStart)
 			if rdataStart+rdataLen > len(msg) {
 				return 0, false
 			}
@@ -722,9 +957,12 @@ func parseDNSMessage(msg []byte, wantResponse bool) (qEnd int, ok bool) {
 					return 0, false
 				}
 				optSeen = true
+				markDNSNonNameOffsets(offsetFlags, rdataStart, rdataEnd)
 				if !validEDNSOptions(msg, rdataStart, rdataEnd) {
 					return 0, false
 				}
+			} else if wantResponse && !markDNSRDataOffsets(msg, rtype, rdataStart, rdataEnd, offsetFlags) {
+				return 0, false
 			}
 			// RFC 8945 requires TSIG to be the final Additional record. RFC
 			// 2931 gives SIG(0) the same placement requirement; a SIG RR is a
@@ -882,7 +1120,8 @@ var dnsQueryEncoding = base64.RawURLEncoding.Strict()
 // which bounds the decoded size of a GET query; it is derived here rather than
 // passed in, so it cannot drift from maxBody. The absolute defaultMaxGetQuerySize
 // ceiling is applied independently. The status return is a non-zero HTTP status
-// code on failure.
+// code on failure. bodyConsumed reports whether a POST body reached EOF, which
+// tells the caller it is safe to clear the short body-read deadline.
 func readDNSQuery(r *http.Request, maxBody int64) ([]byte, int, int, bool) {
 	maxEncoded := base64.RawURLEncoding.EncodedLen(int(maxBody))
 	var msg []byte

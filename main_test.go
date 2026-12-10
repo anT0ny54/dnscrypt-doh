@@ -63,6 +63,35 @@ func testResponseWithPrefixedCompressedOwner(query []byte) []byte {
 	return body
 }
 
+func testSIGRDATA(typeCovered uint16) []byte {
+	return []byte{
+		byte(typeCovered >> 8), byte(typeCovered),
+		1, 0, // Algorithm and labels.
+		0, 0, 0, 60, // Original TTL.
+		0, 0, 0, 1, // Signature expiration.
+		0, 0, 0, 1, // Signature inception.
+		0, 1, // Key tag.
+		0, 0xaa, // Root signer name and one signature octet.
+	}
+}
+
+func testResponseWithAnswerOwnerPointer(query []byte, target int) []byte {
+	body := append([]byte(nil), query...)
+	body[2] = 0x81
+	body[3] = 0x80
+	body[6] = 0x00
+	body[7] = 0x01
+	body = append(body,
+		byte(0xc0|target>>8), byte(target),
+		0x00, 0x01,
+		0x00, 0x01,
+		0x00, 0x00, 0x00, 0x3c,
+		0x00, 0x04,
+		93, 184, 216, 34,
+	)
+	return body
+}
+
 func queryWithQName(id byte, qname []byte) []byte {
 	body := []byte{
 		0x12, id, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
@@ -277,12 +306,327 @@ func TestValidDNSResponseRejectsNestedCompressionPointer(t *testing.T) {
 	}
 }
 
+func TestParseDNSQueryWithOPTDoesNotAllocateOffsetMap(t *testing.T) {
+	query := append(testQuery(73),
+		0x00,       // root-owned OPT
+		0x00, 0x29, // TYPE 41
+		0x10, 0x00, // UDP payload size
+		0x00, 0x00, 0x00, 0x00, // extended RCODE, version, flags
+		0x00, 0x00, // empty options
+	)
+	query[11] = 1 // One Additional record.
+	allocations := testing.AllocsPerRun(100, func() {
+		if _, ok := parseDNSMessage(query, false); !ok {
+			panic("valid OPT query was rejected")
+		}
+	})
+	if allocations != 0 {
+		t.Fatalf("parseDNSMessage allocated %.1f objects for a query with OPT; want 0", allocations)
+	}
+}
+
+func TestDNSOffsetStatePacking(t *testing.T) {
+	// 0 is the unclassified state: a byte no parsed field has claimed.
+	want := []uint8{0, dnsOffsetBlocked, dnsOffsetNameBoundary, dnsOffsetNameData, dnsOffsetNameBoundary, 0, dnsOffsetBlocked, dnsOffsetNameBoundary, dnsOffsetNameData, dnsOffsetBlocked, 0}
+	packed := make([]uint8, (len(want)+3)/4)
+	for offset, state := range want {
+		setDNSOffsetState(packed, offset, state)
+	}
+	for offset, state := range want {
+		if got := dnsOffsetState(packed, offset); got != state {
+			t.Fatalf("dnsOffsetState(%d) = %d, want %d", offset, got, state)
+		}
+	}
+}
+
+func TestValidDNSResponseRejectsCompressionPointerIntoQuestionLabelPayload(t *testing.T) {
+	// The QNAME is one 3-octet label whose payload happens to encode the
+	// standalone name "x." when interpreted from its second byte. A pointer
+	// into that payload is not a pointer to a prior label boundary.
+	query := queryWithQName(70, []byte{0x03, 0x01, 'x', 0x00, 0x00})
+	response := testResponseWithAnswerOwnerPointer(query, 13)
+	if validDNSMessage(response, true) {
+		t.Fatal("expected a compression pointer into question label payload to be rejected")
+	}
+}
+
+func TestValidDNSResponseRejectsCompressionPointerIntoQuestionTypeFields(t *testing.T) {
+	query := queryWithQName(71, []byte{0x01, 'x', 0x00})
+	// QTYPE 256 begins with 0x01 0x00, which looks like a complete one-byte
+	// name if parsed from the QTYPE offset. It is fixed question metadata,
+	// not a valid compression target.
+	query[15], query[16] = 0x01, 0x00
+	response := testResponseWithAnswerOwnerPointer(query, 15)
+	if validDNSMessage(response, true) {
+		t.Fatal("expected a compression pointer into QTYPE/QCLASS to be rejected")
+	}
+}
+
+func TestValidDNSResponseAcceptsCompressionPointerIntoCNAMEData(t *testing.T) {
+	query := testQuery(72)
+	response := append([]byte(nil), query...)
+	response[2], response[3] = 0x81, 0x80
+	response[6], response[7] = 0, 2 // Two answer records.
+	aliasName := []byte{0x05, 'a', 'l', 'i', 'a', 's', 0x07, 'e', 'x', 'a', 'm', 'p', 'l', 'e', 0x03, 'c', 'o', 'm', 0x00}
+	// First answer: CNAME with an uncompressed target name in RDATA.
+	response = append(response,
+		0xc0, 0x0c, // Owner points to the question name.
+		0x00, 0x05, // CNAME
+		0x00, 0x01, // IN
+		0x00, 0x00, 0x00, 0x3c,
+		byte(len(aliasName)>>8), byte(len(aliasName)),
+	)
+	targetOffset := len(response)
+	response = append(response, aliasName...)
+	// Second answer: the owner points to the valid name in the earlier CNAME
+	// RDATA, a field whose RR wire format permits name compression.
+	response = append(response,
+		byte(0xc0|targetOffset>>8), byte(targetOffset),
+		0x00, 0x01, // A
+		0x00, 0x01, // IN
+		0x00, 0x00, 0x00, 0x3c,
+		0x00, 0x04,
+		93, 184, 216, 34,
+	)
+	if !validDNSMessage(response, true) {
+		t.Fatal("expected a compression pointer into a prior CNAME target to be accepted")
+	}
+}
+
+func TestDNSRDataOffsetClassification(t *testing.T) {
+	name := []byte{1, 'x', 0}
+	twoNames := append(append([]byte(nil), name...), name...)
+	soa := append(append([]byte(nil), twoNames...), make([]byte, 20)...)
+	preferenceName := append([]byte{0, 10}, name...)
+	preferenceTwoNames := append([]byte{0, 10}, twoNames...)
+	sigRDATA := append(make([]byte, 18), name...)
+	sigRDATA = append(sigRDATA, 0xaa, 0xbb) // Signature bytes remain blocked.
+	nxtRDATA := append(append([]byte(nil), name...), 0x40, 0x00)
+	srvRDATA := append([]byte{0, 1, 0, 2, 1, 187}, name...)
+	naptrRDATA := append([]byte{0, 1, 0, 2, 1, 's', 1, 's', 0}, name...)
+
+	cases := []struct {
+		name       string
+		rtype      uint16
+		rdata      []byte
+		nameStarts []int
+	}{
+		{name: "NS", rtype: dnsTypeNS, rdata: name, nameStarts: []int{0}},
+		{name: "MD", rtype: dnsTypeMD, rdata: name, nameStarts: []int{0}},
+		{name: "MF", rtype: dnsTypeMF, rdata: name, nameStarts: []int{0}},
+		{name: "CNAME", rtype: dnsTypeCNAME, rdata: name, nameStarts: []int{0}},
+		{name: "MB", rtype: dnsTypeMB, rdata: name, nameStarts: []int{0}},
+		{name: "MG", rtype: dnsTypeMG, rdata: name, nameStarts: []int{0}},
+		{name: "MR", rtype: dnsTypeMR, rdata: name, nameStarts: []int{0}},
+		{name: "PTR", rtype: dnsTypePTR, rdata: name, nameStarts: []int{0}},
+		{name: "SOA", rtype: dnsTypeSOA, rdata: soa, nameStarts: []int{0, len(name)}},
+		{name: "MINFO", rtype: dnsTypeMINFO, rdata: twoNames, nameStarts: []int{0, len(name)}},
+		{name: "RP", rtype: dnsTypeRP, rdata: twoNames, nameStarts: []int{0, len(name)}},
+		{name: "MX", rtype: dnsTypeMX, rdata: preferenceName, nameStarts: []int{2}},
+		{name: "AFSDB", rtype: dnsTypeAFSDB, rdata: preferenceName, nameStarts: []int{2}},
+		{name: "RT", rtype: dnsTypeRT, rdata: preferenceName, nameStarts: []int{2}},
+		{name: "SIG", rtype: dnsTypeSIG, rdata: sigRDATA, nameStarts: []int{18}},
+		{name: "NXT", rtype: dnsTypeNXT, rdata: nxtRDATA, nameStarts: []int{0}},
+		{name: "SRV legacy target", rtype: dnsTypeSRV, rdata: srvRDATA, nameStarts: []int{6}},
+		{name: "NAPTR legacy replacement", rtype: dnsTypeNAPTR, rdata: naptrRDATA, nameStarts: []int{9}},
+		{name: "PX", rtype: dnsTypePX, rdata: preferenceTwoNames, nameStarts: []int{2, 2 + len(name)}},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			flags := make([]uint8, (len(tc.rdata)+3)/4)
+			if !markDNSRDataOffsets(tc.rdata, tc.rtype, 0, len(tc.rdata), flags) {
+				t.Fatal("valid name-bearing RDATA was rejected")
+			}
+			for _, start := range tc.nameStarts {
+				if got := dnsOffsetState(flags, start); got != dnsOffsetNameBoundary {
+					t.Fatalf("offset %d state = %d, want name boundary", start, got)
+				}
+			}
+		})
+	}
+
+	for _, tc := range []struct {
+		name  string
+		rtype uint16
+		rdata []byte
+	}{
+		{name: "TXT", rtype: 16, rdata: []byte{1, 'x', 0}},
+		{name: "KX", rtype: dnsTypeKX, rdata: preferenceName},
+		{name: "unknown type", rtype: 65000, rdata: []byte{1, 'x', 0}},
+	} {
+		t.Run(tc.name+" blocked", func(t *testing.T) {
+			flags := make([]uint8, (len(tc.rdata)+3)/4)
+			if !markDNSRDataOffsets(tc.rdata, tc.rtype, 0, len(tc.rdata), flags) {
+				t.Fatal("opaque RDATA should be structurally retained but blocked as a target")
+			}
+			for offset := range tc.rdata {
+				if got := dnsOffsetState(flags, offset); got != dnsOffsetBlocked {
+					t.Fatalf("offset %d state = %d, want blocked", offset, got)
+				}
+			}
+		})
+	}
+
+	t.Run("KX compressed exchanger rejected", func(t *testing.T) {
+		compressed := []byte{0, 10, 0xc0, 0x0c}
+		flags := make([]uint8, (len(compressed)+3)/4)
+		if markDNSRDataOffsets(compressed, dnsTypeKX, 0, len(compressed), flags) {
+			t.Fatal("accepted a compressed KX exchanger even though KX RDATA forbids compression")
+		}
+	})
+
+	for _, tc := range []struct {
+		name  string
+		rtype uint16
+		rdata []byte
+	}{
+		{name: "truncated NS", rtype: dnsTypeNS, rdata: []byte{3, 'x'}},
+		{name: "truncated SOA", rtype: dnsTypeSOA, rdata: twoNames},
+		{name: "truncated MINFO", rtype: dnsTypeMINFO, rdata: name},
+		{name: "truncated MX", rtype: dnsTypeMX, rdata: []byte{0, 10}},
+		{name: "truncated PX", rtype: dnsTypePX, rdata: preferenceName},
+		{name: "truncated SIG", rtype: dnsTypeSIG, rdata: make([]byte, 17)},
+		{name: "NXT without bitmap", rtype: dnsTypeNXT, rdata: name},
+		{name: "truncated SRV", rtype: dnsTypeSRV, rdata: []byte{0, 1, 0, 2, 1, 187}},
+		{name: "NAPTR without replacement", rtype: dnsTypeNAPTR, rdata: []byte{0, 1, 0, 2, 1, 's', 1, 's', 0}},
+	} {
+		t.Run(tc.name+" rejected", func(t *testing.T) {
+			flags := make([]uint8, (len(tc.rdata)+3)/4)
+			if markDNSRDataOffsets(tc.rdata, tc.rtype, 0, len(tc.rdata), flags) {
+				t.Fatal("accepted truncated or malformed name-bearing RDATA")
+			}
+		})
+	}
+}
+
+func TestValidDNSResponseRejectsCompressionPointerIntoTXTCharacterString(t *testing.T) {
+	response := append([]byte(nil), testQuery(75)...)
+	response[2], response[3] = 0x81, 0x80
+	response[6], response[7] = 0, 2 // Two answer records.
+
+	// TXT RDATA is a sequence of character-strings, not a domain name. These
+	// bytes form two valid strings but also resemble the standalone name "x.".
+	txtRDATA := []byte{1, 'x', 0}
+	response = append(response, testResourceRecord(16, txtRDATA)...)
+	targetOffset := len(response) - len(txtRDATA)
+
+	// The next A record attempts to use the first TXT character-string as its
+	// owner name. A syntactically decodable byte sequence is not a legal target
+	// unless the source RR's RDATA field is defined as a compressible name.
+	response = append(response,
+		byte(0xc0|targetOffset>>8), byte(targetOffset),
+		0x00, 0x01, // A
+		0x00, 0x01, // IN
+		0x00, 0x00, 0x00, 0x3c,
+		0x00, 0x04,
+		93, 184, 216, 34,
+	)
+	if validDNSMessage(response, true) {
+		t.Fatal("accepted compression pointer into TXT character-string data")
+	}
+}
+
+func TestValidDNSResponseRejectsCompressionPointerIntoUnknownRData(t *testing.T) {
+	response := append([]byte(nil), testQuery(77)...)
+	response[2], response[3] = 0x81, 0x80
+	response[6], response[7] = 0, 2
+	unknownRDATA := []byte{1, 'x', 0}
+	response = append(response, testResourceRecord(65000, unknownRDATA)...)
+	targetOffset := len(response) - len(unknownRDATA)
+	response = append(response,
+		byte(0xc0|targetOffset>>8), byte(targetOffset),
+		0x00, 0x01, 0x00, 0x01,
+		0x00, 0x00, 0x00, 0x3c, 0x00, 0x04,
+		93, 184, 216, 34,
+	)
+	if validDNSMessage(response, true) {
+		t.Fatal("accepted compression pointer into unsupported RR RDATA")
+	}
+}
+
+func TestValidDNSResponseAcceptsCompressionPointerIntoMXExchange(t *testing.T) {
+	response := append([]byte(nil), testQuery(76)...)
+	response[2], response[3] = 0x81, 0x80
+	response[6], response[7] = 0, 2 // Two answer records.
+
+	exchange := []byte{4, 'm', 'a', 'i', 'l', 7, 'e', 'x', 'a', 'm', 'p', 'l', 'e', 3, 'c', 'o', 'm', 0}
+	mxRDATA := append([]byte{0x00, 10}, exchange...) // Preference + Exchange.
+	firstRRStart := len(response)
+	response = append(response, testResourceRecord(dnsTypeMX, mxRDATA)...)
+	targetOffset := firstRRStart + 1 + 10 + 2 // Root owner + RR header + preference.
+
+	response = append(response,
+		byte(0xc0|targetOffset>>8), byte(targetOffset),
+		0x00, 0x01, // A
+		0x00, 0x01, // IN
+		0x00, 0x00, 0x00, 0x3c,
+		0x00, 0x04,
+		93, 184, 216, 34,
+	)
+	if !validDNSMessage(response, true) {
+		t.Fatal("rejected compression pointer into the MX Exchange domain-name field")
+	}
+}
+
+func TestValidDNSResponseRejectsCompressionTargetCrossingKnownMetadata(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		labelSize byte
+	}{
+		{name: "terminator lands in RR header", labelSize: 1},
+		{name: "label payload crosses RR header", labelSize: 4},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			response := append([]byte(nil), testQuery(74)...)
+			response[2], response[3] = 0x81, 0x80
+			response[6], response[7] = 0, 3 // Three answer records.
+
+			// First RR: a malformed TXT character-string starts with a label
+			// length that could consume bytes from the next RR if treated as a name.
+			response = append(response,
+				0xc0, 0x0c, // Owner points to the question name.
+				0x00, 0x10, // TXT
+				0x00, 0x01, // IN
+				0x00, 0x00, 0x00, 0x00, // TTL
+				0x00, 0x01, // RDLENGTH = 1
+				tc.labelSize,
+			)
+			target := len(response) - 1
+
+			// Second RR: the root owner and fixed TYPE/CLASS bytes are already
+			// known non-name structure, not part of the first RR's RDATA name.
+			response = append(response,
+				0x00,       // Root owner.
+				0x00, 0x01, // A
+				0x00, 0x01, // IN
+				0x00, 0x00, 0x00, 0x00, // TTL
+				0x00, 0x00, // Empty RDATA.
+			)
+
+			// Third RR: points into the first RR's non-name TXT data. It must
+			// not manufacture a name by continuing through the next RR metadata.
+			response = append(response,
+				byte(0xc0|target>>8), byte(target),
+				0x00, 0x01, // A
+				0x00, 0x01, // IN
+				0x00, 0x00, 0x00, 0x00, // TTL
+				0x00, 0x00, // Empty RDATA.
+			)
+
+			if validDNSMessage(response, true) {
+				t.Fatal("accepted compression target that crosses into parsed RR metadata")
+			}
+		})
+	}
+}
+
 func TestValidDNSResponseRejectsCompressionTargetOverlappingPointer(t *testing.T) {
 	response := testResponse(testQuery(19))
-	// The answer owner pointer begins at offset 29 and targets offset 27.
-	// Make offset 27 look like a four-byte label whose payload crosses the
-	// pointer itself; subsequent RR header bytes then look like a terminating
-	// name. The target is earlier, but it is not a complete prior name.
+	// The answer owner pointer begins at offset 29 and targets offset 27,
+	// which is the high byte of the question's QCLASS: fixed metadata, not a
+	// name. Making that byte look like a four-byte label would also run its
+	// payload across the pointer itself. Both faults must be rejected.
 	response[27] = 4
 	response[28] = 'x'
 	response[29] = 0xc0
@@ -515,7 +859,7 @@ func TestValidDNSResponseRejectsDuplicateOPTRecords(t *testing.T) {
 func TestValidDNSResponseRequiresTSIGAndSIG0LastInAdditional(t *testing.T) {
 	opt := testResourceRecord(dnsTypeOPT, nil)
 	tsig := testResourceRecord(dnsTypeTSIG, nil)
-	sig0 := testResourceRecord(dnsTypeSIG, []byte{0x00, 0x00})
+	sig0 := testResourceRecord(dnsTypeSIG, testSIGRDATA(0))
 	other := testResourceRecord(1, nil)
 
 	tests := []struct {
@@ -552,7 +896,7 @@ func TestValidDNSResponseRequiresTSIGAndSIG0LastInAdditional(t *testing.T) {
 		},
 		{
 			name:      "ordinary SIG may precede another additional record",
-			records:   [][]byte{testResourceRecord(dnsTypeSIG, []byte{0x00, 0x01}), other},
+			records:   [][]byte{testResourceRecord(dnsTypeSIG, testSIGRDATA(1)), other},
 			wantValid: true,
 		},
 	}
@@ -912,7 +1256,7 @@ func TestGetenvBoolUsesFallbackForInvalidValue(t *testing.T) {
 func TestParseClientIPCanonicalizesMappedIPv4(t *testing.T) {
 	r := httptest.NewRequest(http.MethodGet, "http://example.test/", nil)
 	r.RemoteAddr = "127.0.0.1:8080"
-	r.Header.Set("CF-Connecting-IP", "::ffff:192.0.2.1")
+	r.Header.Set("X-Forwarded-For", "::ffff:192.0.2.1")
 	got := parseClientIP(r, true)
 	want := netip.MustParseAddr("192.0.2.1")
 	if got != want {
@@ -2136,15 +2480,65 @@ func TestParseDNSMessageReportsQuestionEnd(t *testing.T) {
 	}
 }
 
-func TestParseClientIPUsesFirstForwardedAddressOnlyWhenTrusted(t *testing.T) {
+func TestParseClientIPUsesRightmostForwardedAddressOnlyWhenTrusted(t *testing.T) {
 	r := httptest.NewRequest(http.MethodGet, "http://example.test/", nil)
 	r.RemoteAddr = "127.0.0.1:8080"
-	r.Header.Set("X-Forwarded-For", "198.51.100.7, 10.0.0.1")
+	// A client may prepend arbitrary values; a trusted append-style proxy puts
+	// the observed peer address at the right edge of the chain.
+	r.Header.Set("X-Forwarded-For", "203.0.113.9, 198.51.100.7")
 	if got, want := parseClientIP(r, true), netip.MustParseAddr("198.51.100.7"); got != want {
-		t.Fatalf("trusted: got %s, want %s", got, want)
+		t.Fatalf("trusted: got %s, want rightmost address %s", got, want)
 	}
 	if got, want := parseClientIP(r, false), netip.MustParseAddr("127.0.0.1"); got != want {
-		t.Fatalf("untrusted: got %s, want %s", got, want)
+		t.Fatalf("untrusted: got %s, want remote address %s", got, want)
+	}
+}
+
+func TestParseClientIPIgnoresCFConnectingIP(t *testing.T) {
+	r := httptest.NewRequest(http.MethodGet, "http://example.test/", nil)
+	r.RemoteAddr = "127.0.0.1:8080"
+	r.Header.Set("CF-Connecting-IP", "198.51.100.7")
+	if got, want := parseClientIP(r, true), netip.MustParseAddr("127.0.0.1"); got != want {
+		t.Fatalf("got %s, want remote address %s when only CF-Connecting-IP is supplied", got, want)
+	}
+}
+
+func TestParseClientIPDoesNotFallBackToEarlierForwardedValues(t *testing.T) {
+	r := httptest.NewRequest(http.MethodGet, "http://example.test/", nil)
+	r.RemoteAddr = "127.0.0.1:8080"
+	r.Header.Set("X-Forwarded-For", "198.51.100.7, not-an-ip")
+	if got, want := parseClientIP(r, true), netip.MustParseAddr("127.0.0.1"); got != want {
+		t.Fatalf("got %s, want remote address %s for malformed rightmost value", got, want)
+	}
+}
+
+func TestParseClientIPUsesLastForwardedHeaderValue(t *testing.T) {
+	r := httptest.NewRequest(http.MethodGet, "http://example.test/", nil)
+	r.RemoteAddr = "127.0.0.1:8080"
+	r.Header.Add("X-Forwarded-For", "203.0.113.9")
+	r.Header.Add("X-Forwarded-For", "198.51.100.7")
+	if got, want := parseClientIP(r, true), netip.MustParseAddr("198.51.100.7"); got != want {
+		t.Fatalf("got %s, want final header value %s", got, want)
+	}
+}
+
+func TestParseClientIPSupportsForwardedClientPort(t *testing.T) {
+	for _, tt := range []struct {
+		name  string
+		value string
+		want  netip.Addr
+	}{
+		{name: "IPv4", value: "198.51.100.7:443", want: netip.MustParseAddr("198.51.100.7")},
+		{name: "IPv6", value: "[2001:db8::7]:443", want: netip.MustParseAddr("2001:db8::7")},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			r := httptest.NewRequest(http.MethodGet, "http://example.test/", nil)
+			r.RemoteAddr = "127.0.0.1:8080"
+			r.Header.Set("X-Forwarded-For", tt.value)
+			if got := parseClientIP(r, true); got != tt.want {
+				t.Fatalf("got %s, want %s", got, tt.want)
+			}
+		})
 	}
 }
 

@@ -1,58 +1,32 @@
 # Changelog
 
-This project does not use semantic versioning. Pinned component versions are
-recorded in the Dockerfile. Only the latest modification log is retained.
+## 1.0.1 — 2026-12-10
 
-## Latest modification — 2026-11-30
+Review pass. Runtime behaviour is unchanged. The version is not bumped. This file keeps only the latest entry.
 
 ### Changed
 
-- `README.md`: refreshed the reproducible fuzz and GET benchmark measurements
-  from this review pass.
-- `CHANGELOG.md`: replaced the previous entry with this latest review log.
+- `README.md`: the Validation record now gives the correct total (15 files, 5,236 lines) and lists the checks run in this pass. It also states what was not verified. The earlier review-history notes and superseded figures were removed.
+- `.env.example`: the comment no longer says the template cannot drift from `main.go`. The defaults are a manual copy, so the comment now asks that both be updated together.
+- `CHANGELOG.md`: rewritten to cover this pass only.
 
-### Review scope and findings
+### Review findings
 
-- Rechecked DNS wire parsing and compression bounds, EDNS framing and record
-  placement, query decoding and size limits, POST body deadlines, bounded body
-  reads and error drains, upstream response matching, rate-limit concurrency
-  and cleanup, logical-clock behavior, client identity parsing, health probing,
-  shutdown supervision, and deployment/configuration integration. No
-  additional dead or redundant production code, confirmed defects,
-  configuration conflicts or safe source optimizations were found. The
-  existing bounded upstream error-body drain and its regression tests remain
-  unchanged. No Go source, test or deployment file needed modification in
-  this pass.
-- Rechecked current upstream component information against official sources:
-  dnscrypt-proxy 2.1.21 is the latest release listed and its GitHub tag is
-  marked verified; the Go 1.27.4 Linux amd64 and arm64 archive checksums in the
-  Dockerfile match go.dev; Alpine 3.24.4 is the current stable release listed
-  by Alpine. The project pins and repository deployment settings remain
-  unchanged. The Docker image remains pinned to dnscrypt-proxy 2.1.20 because
-  the generated 2.1.21 source archive checksum has not been independently
-  established here and this environment cannot run a Docker build or the real
-  `dnscrypt-proxy -check` step.
+- All 15 project files were read in full.
+- No dead or redundant code. Each of the 61 functions, types and variables and each of the 62 constants is referenced outside its own declaration.
+- No functional defect was confirmed in `main.go`, `main_test.go`, `entrypoint.sh`, `Dockerfile`, `docker-compose.yml`, `dnscrypt-proxy.toml` or the keep-alive workflow.
+- The three DNS stamps in `dnscrypt-proxy.toml` decode to the hostnames and IPv4 addresses listed in the README.
+- `entrypoint.sh` supervision was run with stub binaries under dash. SIGTERM exits 0 with no orphaned children. If either service stops, the supervisor exits 1 with the matching message and stops the other service.
 
-### Validation
+### Open item (not changed)
 
-- Available toolchain: Go 1.23.2. On a scratch copy with only the `go.mod`
-  directive lowered from `1.27` to `1.23`, `gofmt`, unit tests, `go vet`, race
-  detection, coverage, native amd64 build and Linux arm64 cross-build pass.
-  Statement coverage is 87.4%. The repository's `go.mod` remains `go 1.27`.
-- POSIX `sh -n` and BusyBox `sh -n` pass. The Compose and GitHub Actions YAML
-  files parse, and `dnscrypt-proxy.toml` parses with the expected empty public
-  listener list and loopback DoH listener. The fixed loopback host, port and
-  `/dns-query` path also match between `main.go` and `dnscrypt-proxy.toml`.
-- `FuzzParseDNSMessage` completed a 5-second, single-worker smoke run with
-  52,278 executions and no failure. This is not an exhaustive fuzz campaign.
-- `BenchmarkReadDNSQueryGET` measured 83.58–84.42 ns/op, 32 B/op and one
-  allocation per operation across three runs. This local microbenchmark is
-  not a throughput claim.
+- The gateway rejects a response when a compression pointer targets a name whose own labels end in another pointer. An earlier dnspython check rejected 307 of 316 valid responses. That pass attributed the rejections to this rule but did not separate it from the offset-state checks. The rule is a deliberate policy in `main.go`, so it was left as it is. Whether real upstream answers reach the gateway in this form depends on how dnscrypt-proxy re-encodes them, which is unverified. Test live dnscrypt-proxy output before changing or keeping the rule.
 
-### Environment limitations
+### Not changed
 
-- Go 1.27.4 could not be run directly; only the scratch validation copy used
-  Go 1.23.2.
-- Docker, ShellCheck and the `dnscrypt-proxy` binary were unavailable. The
-  Docker image build, real `dnscrypt-proxy -check`, live HaGeZi queries and
-  deployed end-to-end behavior were not tested.
+- No Go code was changed. The sandbox had no Go toolchain or network access. The image build runs `go test` and `go vet`, so an uncompiled edit could break the build.
+- Candidates considered and not applied: removing the `tar` package from the build stage (unverified against the Alpine base image), pooling the response offset map in `parseDNSMessage` (a small gain that needs benchmarking), and container hardening such as `read_only`, `cap_drop` and `no-new-privileges` (changes runtime behaviour and needs a container run).
+
+### Not verified
+
+- Go 1.27.5 build and tests, `go vet`, the Docker image build (including the certificate step), Docker Compose runtime, GitHub Actions schema validation, ShellCheck, Hadolint, Staticcheck, Actionlint, the real `dnscrypt-proxy -check` step, live upstream queries, the Go and dnscrypt-proxy archive checksums, and the pinned action commit.

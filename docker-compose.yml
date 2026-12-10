@@ -9,20 +9,21 @@ services:
     # container) instead of silently diverging from it.
     ports:
       - "${PORT:-8080}:${PORT:-8080}"
-    # Optional local overrides (copy .env.example to .env). The "required: false"
-    # env_file syntax needs Docker Compose 2.24 or newer.
+    # Optional local overrides (copy .env.example to .env). Set DOH_ENV_FILE
+    # to select another file; pass that same file with --env-file so Compose
+    # also uses it for PORT/TRUST_PROXY_HEADERS interpolation.
+    # The "required: false" env_file syntax needs Docker Compose 2.24 or newer.
     env_file:
-      - path: .env
+      - path: "${DOH_ENV_FILE:-.env}"
         required: false
     # Compose interpolation does not automatically pass shell variables into
     # the container, so these two are passed explicitly:
     # - PORT keeps the listener and the published container port from
     #   diverging when the shell overrides .env.
-    # - TRUST_PROXY_HEADERS defaults to false here even though the image
-    #   defaults to true for SnapDeploy's managed edge, because Compose
-    #   publishes the port directly. Set it to true only when a trusted proxy
-    #   overwrites forwarding headers; spoofed headers can bypass per-IP rate
-    #   limits on a directly reachable port.
+    # - TRUST_PROXY_HEADERS defaults to false both here and in the image.
+    #   Enable it only when the final trusted ingress appends its observed
+    #   peer address as the rightmost X-Forwarded-For value. A directly
+    #   reachable port must not trust caller-supplied forwarding headers.
     environment:
       PORT: "${PORT:-8080}"
       TRUST_PROXY_HEADERS: "${TRUST_PROXY_HEADERS:-false}"
