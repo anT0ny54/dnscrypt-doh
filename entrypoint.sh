@@ -53,8 +53,9 @@ child_running() {
   # The comm field is parenthesized and may contain spaces; strip through its
   # final ") " delimiter so the first remaining field is the process state.
   process_stat=${process_stat##*) }
+  # Lowercase x is the dead state on older Linux kernels (2.6.33–3.13).
   case "$process_stat" in
-    Z*|X*) return 1 ;;
+    Z*|X*|x*) return 1 ;;
     *) return 0 ;;
   esac
 }

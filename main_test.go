@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"math/rand"
+	"mime"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -73,6 +74,34 @@ func testSIGRDATA(typeCovered uint16) []byte {
 		0, 1, // Key tag.
 		0, 0xaa, // Root signer name and one signature octet.
 	}
+}
+
+func testTSIGRDATA() []byte {
+	return []byte{
+		0x0b, 'h', 'm', 'a', 'c', '-', 's', 'h', 'a', '2', '5', '6', 0, // Algorithm Name.
+		0, 0, 0, 0, 0, 1, // Time Signed (48 bits).
+		0x01, 0x2c, // Fudge = 300 seconds.
+		0, 1, 0xaa, // MAC Size = 1, MAC = 0xaa.
+		0x12, 0x34, // Original ID.
+		0, 0, // Error.
+		0, 0, // Other Len = 0.
+	}
+}
+
+func testTSIGRecord(owner, rdata []byte, class uint16, ttl uint32) []byte {
+	rr := append([]byte(nil), owner...)
+	rr = append(rr,
+		0x00, 0xfa, // TYPE = TSIG.
+		byte(class>>8), byte(class),
+		byte(ttl>>24), byte(ttl>>16), byte(ttl>>8), byte(ttl),
+		byte(len(rdata)>>8), byte(len(rdata)),
+	)
+	return append(rr, rdata...)
+}
+
+func validTestTSIGRecord() []byte {
+	owner := []byte{3, 'k', 'e', 'y', 7, 'e', 'x', 'a', 'm', 'p', 'l', 'e', 3, 'c', 'o', 'm', 0}
+	return testTSIGRecord(owner, testTSIGRDATA(), 255, 0)
 }
 
 func testResponseWithAnswerOwnerPointer(query []byte, target int) []byte {
@@ -735,23 +764,8 @@ func TestValidDNSMessageRejectsNonOPTAdditionalInQuery(t *testing.T) {
 func TestValidDNSMessageRejectsTSIGAndSIG0ClientQueries(t *testing.T) {
 	// These records have complete wire framing and the standard Additional
 	// placement, but this gateway intentionally does not authenticate them.
-	tsigRDATA := []byte{
-		0x0b, 'h', 'm', 'a', 'c', '-', 's', 'h', 'a', '2', '5', '6', 0, // algorithm name
-		0, 0, 0, 0, 0, 1, // 48-bit signing time
-		0x01, 0x2c, // fudge = 300 seconds
-		0, 1, 0xaa, // one-byte MAC
-		0x12, 0x34, // original ID
-		0, 0, // error
-		0, 0, // other data length = 0
-	}
-	tsigRR := []byte{
-		0x03, 'k', 'e', 'y', 0, // owner name
-		0x00, 0xfa, // TSIG
-		0x00, 0xff, // ANY class
-		0, 0, 0, 0, // TTL = 0
-		byte(len(tsigRDATA) >> 8), byte(len(tsigRDATA)),
-	}
-	tsigRR = append(tsigRR, tsigRDATA...)
+	// Owner "key.", class ANY, TTL 0, and the shared valid TSIG RDATA.
+	tsigRR := testTSIGRecord([]byte{0x03, 'k', 'e', 'y', 0}, testTSIGRDATA(), 255, 0)
 
 	// SIG(0): Type Covered = 0, algorithm, labels, original TTL, expiration,
 	// inception, key tag, signer name (root), and one signature octet.
@@ -856,9 +870,62 @@ func TestValidDNSResponseRejectsDuplicateOPTRecords(t *testing.T) {
 	}
 }
 
+func TestValidDNSResponseValidatesTSIGStructure(t *testing.T) {
+	query := testQuery(33)
+	buildResponse := func(record []byte) []byte {
+		response := testResponse(query)
+		response[10], response[11] = 0, 1 // One Additional record.
+		return append(response, record...)
+	}
+
+	valid := validTestTSIGRecord()
+	if !validDNSMessage(buildResponse(valid), true) {
+		t.Fatal("expected a structurally valid final TSIG record to be accepted")
+	}
+	compressedOwner := testTSIGRecord([]byte{0xc0, 0x0c}, testTSIGRDATA(), 255, 0)
+	if !validDNSMessage(buildResponse(compressedOwner), true) {
+		t.Fatal("expected a TSIG owner name with a valid prior compression target to be accepted")
+	}
+
+	owner := []byte{3, 'k', 'e', 'y', 7, 'e', 'x', 'a', 'm', 'p', 'l', 'e', 3, 'c', 'o', 'm', 0}
+	validRDATA := testTSIGRDATA()
+	algorithmEnd, ok := dnsNameEndUncompressed(validRDATA, 0)
+	if !ok {
+		t.Fatal("test TSIG algorithm name should be valid")
+	}
+
+	badMacLength := append([]byte(nil), validRDATA...)
+	badMacLength[algorithmEnd+8], badMacLength[algorithmEnd+9] = 0xff, 0xff
+	badOtherLength := append([]byte(nil), validRDATA...)
+	badOtherLength = append(badOtherLength, 0xaa)
+	compressedAlgorithm := append([]byte{0xc0, 0x0c}, make([]byte, 16)...)
+
+	tests := []struct {
+		name   string
+		record []byte
+	}{
+		{name: "empty RDATA", record: testTSIGRecord(owner, nil, 255, 0)},
+		{name: "truncated mandatory fields", record: testTSIGRecord(owner, validRDATA[:len(validRDATA)-1], 255, 0)},
+		{name: "compressed algorithm name", record: testTSIGRecord(owner, compressedAlgorithm, 255, 0)},
+		{name: "MAC length exceeds remaining RDATA", record: testTSIGRecord(owner, badMacLength, 255, 0)},
+		{name: "Other Len mismatch", record: testTSIGRecord(owner, badOtherLength, 255, 0)},
+		{name: "CLASS is not ANY", record: testTSIGRecord(owner, validRDATA, 1, 0)},
+		{name: "TTL is not zero", record: testTSIGRecord(owner, validRDATA, 255, 1)},
+		{name: "root algorithm name", record: testTSIGRecord(owner, append([]byte{0}, validRDATA[algorithmEnd:]...), 255, 0)},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if validDNSMessage(buildResponse(tc.record), true) {
+				t.Fatal("accepted malformed TSIG record")
+			}
+		})
+	}
+}
+
 func TestValidDNSResponseRequiresTSIGAndSIG0LastInAdditional(t *testing.T) {
 	opt := testResourceRecord(dnsTypeOPT, nil)
-	tsig := testResourceRecord(dnsTypeTSIG, nil)
+	tsig := validTestTSIGRecord()
 	sig0 := testResourceRecord(dnsTypeSIG, testSIGRDATA(0))
 	other := testResourceRecord(1, nil)
 
@@ -1902,6 +1969,64 @@ func TestUpstreamTransportCapsResponseHeaders(t *testing.T) {
 	}
 }
 
+func TestHasSingleDNSMessageContentType(t *testing.T) {
+	tests := []struct {
+		name   string
+		values []string
+		want   bool
+	}{
+		{name: "missing", want: false},
+		{name: "single value", values: []string{"application/dns-message"}, want: true},
+		{name: "single value with parameter", values: []string{"application/dns-message; charset=binary"}, want: true},
+		{name: "malformed parameter", values: []string{"application/dns-message; charset="}, want: false},
+		{name: "duplicate identical values", values: []string{"application/dns-message", "application/dns-message"}, want: false},
+		{name: "conflicting values", values: []string{"application/dns-message", "text/plain"}, want: false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			header := make(http.Header)
+			for _, value := range tt.values {
+				header.Add("Content-Type", value)
+			}
+			if got := hasSingleDNSMessageContentType(header); got != tt.want {
+				t.Fatalf("hasSingleDNSMessageContentType(%v) = %t, want %t", tt.values, got, tt.want)
+			}
+		})
+	}
+}
+
+func TestDoHRejectsDuplicateRequestContentType(t *testing.T) {
+	s := newTestGateway("http://127.0.0.1:9/dns-query")
+	req := httptest.NewRequest(http.MethodPost, defaultDoHPath, strings.NewReader(string(testQuery(13))))
+	req.Header.Set("Content-Type", "application/dns-message")
+	req.Header.Add("Content-Type", "text/plain")
+	rec := httptest.NewRecorder()
+	s.doh(rec, req)
+	if rec.Code != http.StatusUnsupportedMediaType {
+		t.Fatalf("status = %d, want 415 for duplicate Content-Type fields; body=%s", rec.Code, rec.Body.String())
+	}
+}
+
+func TestDoHRejectsDuplicateUpstreamContentType(t *testing.T) {
+	query := testQuery(14)
+	response := testResponse(query)
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Add("Content-Type", "application/dns-message")
+		w.Header().Add("Content-Type", "text/plain")
+		_, _ = w.Write(response)
+	}))
+	defer upstream.Close()
+
+	s := newTestGateway(upstream.URL)
+	req := httptest.NewRequest(http.MethodPost, defaultDoHPath, strings.NewReader(string(query)))
+	req.Header.Set("Content-Type", "application/dns-message")
+	rec := httptest.NewRecorder()
+	s.doh(rec, req)
+	if rec.Code != http.StatusBadGateway {
+		t.Fatalf("status = %d, want 502 for duplicate upstream Content-Type fields; body=%s", rec.Code, rec.Body.String())
+	}
+}
+
 func TestDoHRejectsInvalidUpstreamContentType(t *testing.T) {
 	query := testQuery(14)
 	response := testResponse(query)
@@ -2914,5 +3039,318 @@ func BenchmarkReadDNSQueryGET(b *testing.B) {
 		if _, _, status, _ := readDNSQuery(req, defaultMaxBodyBytes); status != 0 {
 			b.Fatalf("status = %d", status)
 		}
+	}
+}
+
+// TestIsDNSMessageContentTypeFastPathMatchesParse pins the exact-match fast
+// path to the full media-type parse: case variants and parameters must keep
+// their previous results, and look-alike media types must still be rejected.
+func TestIsDNSMessageContentTypeFastPathMatchesParse(t *testing.T) {
+	for _, tc := range []struct {
+		value string
+		want  bool
+	}{
+		{"application/dns-message", true},
+		{"Application/DNS-Message", true},
+		{"application/dns-message; charset=binary", true},
+		{"application/dns-message;", true}, // mime.ParseMediaType accepts a trailing semicolon
+		{"application/dns-messages", false},
+		{"application/dns-message/extra", false},
+		{"text/plain", false},
+		{"", false},
+	} {
+		if got := isDNSMessageContentType(tc.value); got != tc.want {
+			t.Errorf("isDNSMessageContentType(%q) = %t, want %t", tc.value, got, tc.want)
+		}
+	}
+}
+
+// TestIsDNSMessageContentTypeExactValueDoesNotAllocate guards the optimization
+// itself: the common exact media type must not reach mime.ParseMediaType.
+func TestIsDNSMessageContentTypeExactValueDoesNotAllocate(t *testing.T) {
+	allocations := testing.AllocsPerRun(100, func() {
+		if !isDNSMessageContentType("application/dns-message") {
+			panic("exact application/dns-message was rejected")
+		}
+	})
+	if allocations != 0 {
+		t.Fatalf("isDNSMessageContentType allocated %.1f objects for the exact media type; want 0", allocations)
+	}
+}
+
+// BenchmarkContentTypeCheck measures the exact-match fast path that the DoH
+// handler takes for every POST, the form real clients send.
+func BenchmarkContentTypeCheck(b *testing.B) {
+	b.ReportAllocs()
+	for i := 0; i < b.N; i++ {
+		if !isDNSMessageContentType(dnsMessageMediaType) {
+			b.Fatal("exact media type rejected")
+		}
+	}
+}
+
+// BenchmarkContentTypeCheckFullParse measures the mime.ParseMediaType path that
+// the fast path replaces, so the performance note can be reproduced directly.
+func BenchmarkContentTypeCheckFullParse(b *testing.B) {
+	b.ReportAllocs()
+	for i := 0; i < b.N; i++ {
+		mediaType, _, err := mime.ParseMediaType(dnsMessageMediaType)
+		if err != nil || !strings.EqualFold(mediaType, dnsMessageMediaType) {
+			b.Fatal("exact media type rejected")
+		}
+	}
+}
+
+// TestParseDNSResponseSmallMessageDoesNotAllocate pins the stack-resident
+// compression map: a typical response must validate without any heap work.
+func TestParseDNSResponseSmallMessageDoesNotAllocate(t *testing.T) {
+	resp := testResponse(testQuery(8))
+	allocations := testing.AllocsPerRun(100, func() {
+		if _, ok := parseDNSMessage(resp, true); !ok {
+			panic("valid response was rejected")
+		}
+	})
+	if allocations != 0 {
+		t.Fatalf("parseDNSMessage allocated %.1f objects for a small response; want 0", allocations)
+	}
+}
+
+// txtRDATAOfLength returns TXT RDATA of exactly n bytes, split into
+// character-strings of at most 255 bytes each.
+func txtRDATAOfLength(n int) []byte {
+	var out []byte
+	for rem := n; rem > 0; {
+		l := min(rem-1, 255)
+		out = append(out, byte(l))
+		out = append(out, make([]byte, l)...)
+		rem -= 1 + l
+	}
+	return out
+}
+
+// TestParseDNSResponseAcrossStackBufferBoundary validates responses on both
+// sides of the stack-buffer size (offsetStackBytes*4 bytes). The stack and heap
+// offset maps must give identical results across the whole range.
+func TestParseDNSResponseAcrossStackBufferBoundary(t *testing.T) {
+	limit := offsetStackBytes * 4
+	query := testQuery(9)
+	for n := limit - 128; n <= limit+128; n++ {
+		resp := append([]byte(nil), testResponse(query)...)
+		resp[7] = 2 // Two answer records: the base A record and the TXT record.
+		resp = append(resp, testResourceRecord(16, txtRDATAOfLength(n))...)
+		if !validDNSMessage(resp, true) {
+			t.Fatalf("response of %d bytes (boundary %d) was rejected", len(resp), limit)
+		}
+	}
+}
+
+// BenchmarkParseDNSResponse measures validation of a typical small upstream
+// response, the path that uses the stack-resident compression-offset map.
+func BenchmarkParseDNSResponse(b *testing.B) {
+	resp := testResponse(testQuery(7))
+	b.ReportAllocs()
+	for i := 0; i < b.N; i++ {
+		if _, ok := parseDNSMessage(resp, true); !ok {
+			b.Fatal("valid response was rejected")
+		}
+	}
+}
+
+func TestGetenvTrimsValueAndFallsBackOnBlank(t *testing.T) {
+	t.Setenv("DOH_TEST_GETENV", "  value  ")
+	if got := getenv("DOH_TEST_GETENV", "fallback"); got != "value" {
+		t.Fatalf("getenv trimmed value = %q, want %q", got, "value")
+	}
+	t.Setenv("DOH_TEST_GETENV", "   ")
+	if got := getenv("DOH_TEST_GETENV", "fallback"); got != "fallback" {
+		t.Fatalf("getenv blank value = %q, want fallback", got)
+	}
+}
+
+func TestGetenvBoolBlankUsesFallback(t *testing.T) {
+	t.Setenv("DOH_TEST_BOOL", "   ")
+	if got := getenvBool("DOH_TEST_BOOL", true); !got {
+		t.Fatal("blank boolean with true fallback should be true")
+	}
+	if got := getenvBool("DOH_TEST_BOOL", false); got {
+		t.Fatal("blank boolean with false fallback should be false")
+	}
+}
+
+func TestNewRateLimiterClampsOutOfRangeParameters(t *testing.T) {
+	check := func(name string, r *rateLimiter) {
+		t.Helper()
+		if r.limit != defaultRateLimit || r.windowSec != defaultRateWindowSec || r.maxEntries != defaultClientEntries {
+			t.Fatalf("%s: limit=%d window=%d maxEntries=%d, want defaults %d/%d/%d",
+				name, r.limit, r.windowSec, r.maxEntries, defaultRateLimit, defaultRateWindowSec, defaultClientEntries)
+		}
+	}
+	check("zero values", newRateLimiter(0, 0, 0))
+	check("above maxima", newRateLimiter(maxRateLimit+1, maxRateWindowSec+1, maxClientEntries+1))
+}
+
+func TestDrainUpstreamErrorBodySkipsKnownOversizedBody(t *testing.T) {
+	body := &trackingBody{}
+	resp := &http.Response{ContentLength: 65, Body: body}
+	if err := drainUpstreamErrorBody(resp, 64); err != nil {
+		t.Fatalf("drainUpstreamErrorBody error = %v, want nil", err)
+	}
+	if body.read {
+		t.Fatal("error body with Content-Length above the limit was read; it should be discarded unread")
+	}
+
+	small := &countingReader{remaining: 3}
+	resp = &http.Response{ContentLength: 3, Body: io.NopCloser(small)}
+	if err := drainUpstreamErrorBody(resp, 64); err != nil {
+		t.Fatalf("small error body: drainUpstreamErrorBody error = %v", err)
+	}
+	if small.read != 3 {
+		t.Fatalf("small error body drained %d bytes, want 3", small.read)
+	}
+}
+
+func TestDoHRejectsOversizedDNSValueWithExtraParameter(t *testing.T) {
+	// An "&" disables the separator-less fast-fail, so this exercises the
+	// encoded-length check after url.ParseQuery extracts the dns value.
+	s := newTestGateway("http://127.0.0.1:9/dns-query")
+	long := strings.Repeat("A", defaultMaxGetQuerySize+1)
+	req := httptest.NewRequest(http.MethodGet, defaultDoHPath+"?dns="+long+"&x=1", nil)
+	rec := httptest.NewRecorder()
+	s.doh(rec, req)
+	if rec.Code != http.StatusRequestURITooLong {
+		t.Fatalf("status = %d, want 414; body=%s", rec.Code, rec.Body.String())
+	}
+}
+
+func TestReadDNSQueryReportsBodyReadErrorAsBadRequest(t *testing.T) {
+	req := httptest.NewRequest(http.MethodPost, defaultDoHPath, nil)
+	req.Body = errReadCloser{err: io.ErrUnexpectedEOF}
+	req.ContentLength = -1
+	req.Header.Set("Content-Type", "application/dns-message")
+	_, _, status, consumed := readDNSQuery(req, defaultMaxBodyBytes)
+	if status != http.StatusBadRequest {
+		t.Fatalf("status = %d, want 400", status)
+	}
+	if consumed {
+		t.Fatal("a failed body read must not report the body as consumed")
+	}
+}
+
+func TestUpstreamReadyReturnsCachedResultWhileProbeRunning(t *testing.T) {
+	// A zero probeAt makes the cache stale, so only the probeRunning branch can
+	// answer. The upstream is unreachable; a real probe would report false.
+	s := newTestGateway("http://127.0.0.1:1/dns-query")
+	s.probeRunning = true
+	s.probeOK = true
+	if !s.upstreamReady() {
+		t.Fatal("while a probe runs, the last cached success should be returned")
+	}
+	if !s.probeRunning {
+		t.Fatal("a caller must not clear the in-flight probe marker")
+	}
+
+	s.probeOK = false
+	if s.upstreamReady() {
+		t.Fatal("while a probe runs, the last cached failure should be returned")
+	}
+}
+
+func TestDNSQuestionEqualComparesNamesCaseInsensitively(t *testing.T) {
+	upper := queryWithQName(82, []byte{0x03, 'W', 'W', 'W', 0x00})
+	lower := queryWithQName(82, []byte{0x03, 'w', 'w', 'w', 0x00})
+	upperEnd, ok := parseDNSMessage(upper, false)
+	if !ok {
+		t.Fatal("upper-case query should validate")
+	}
+	lowerEnd, ok := parseDNSMessage(lower, false)
+	if !ok {
+		t.Fatal("lower-case query should validate")
+	}
+	if !dnsQuestionEqual(upper, upperEnd, lower, lowerEnd) || !dnsQuestionEqual(lower, lowerEnd, upper, upperEnd) {
+		t.Fatal("question names differing only in ASCII case should compare equal")
+	}
+
+	shorter := queryWithQName(82, []byte{0x01, 'w', 0x00})
+	shorterEnd, ok := parseDNSMessage(shorter, false)
+	if !ok {
+		t.Fatal("shorter query should validate")
+	}
+	if dnsQuestionEqual(upper, upperEnd, shorter, shorterEnd) {
+		t.Fatal("question sections of different length must not compare equal")
+	}
+
+	otherType := append([]byte(nil), lower...)
+	otherType[len(otherType)-1] = 0x1c // QTYPE AAAA instead of A
+	otherEnd, ok := parseDNSMessage(otherType, false)
+	if !ok {
+		t.Fatal("AAAA query should validate")
+	}
+	if dnsQuestionEqual(upper, upperEnd, otherType, otherEnd) {
+		t.Fatal("questions with different QTYPE must not compare equal")
+	}
+}
+
+func TestValidDNSMessageRejectsTruncatedQuestionLabel(t *testing.T) {
+	// The label claims 10 bytes, but only 7 follow before the message ends.
+	query := queryWithQName(83, []byte{10, 'a', 'b', 'c'})
+	if validDNSMessage(query, false) {
+		t.Fatal("expected a question label longer than the message to be rejected")
+	}
+}
+
+func TestValidDNSResponseRejectsRDLengthPastMessageEnd(t *testing.T) {
+	response := testResponse(testQuery(79))
+	// RDLENGTH sits at offset 39-40. Claim 9 bytes where only 4 remain.
+	response[39], response[40] = 0x00, 0x09
+	if validDNSMessage(response, true) {
+		t.Fatal("expected RDLENGTH extending past the message to be rejected")
+	}
+}
+
+func TestValidDNSResponseRejectsMalformedNameRDATA(t *testing.T) {
+	response := append([]byte(nil), testQuery(78)...)
+	response[2], response[3] = 0x81, 0x80
+	response[6], response[7] = 0, 1
+	// CNAME RDATA whose label claims 5 bytes but holds only 2.
+	response = append(response, testResourceRecord(dnsTypeCNAME, []byte{5, 'a', 'b'})...)
+	if validDNSMessage(response, true) {
+		t.Fatal("expected CNAME RDATA with a truncated name to be rejected")
+	}
+}
+
+func TestValidDNSResponseRejectsShortTSIGFixedFields(t *testing.T) {
+	owner := []byte{3, 'k', 'e', 'y', 0}
+	// Algorithm name, then only 10 bytes where the fixed fields need 16.
+	rdata := append([]byte{0x0b, 'h', 'm', 'a', 'c', '-', 's', 'h', 'a', '2', '5', '6', 0}, make([]byte, 10)...)
+	response := testResponse(testQuery(80))
+	response[10], response[11] = 0, 1
+	response = append(response, testTSIGRecord(owner, rdata, 255, 0)...)
+	if validDNSMessage(response, true) {
+		t.Fatal("expected TSIG with truncated fixed fields after the algorithm name to be rejected")
+	}
+}
+
+func TestDNSRDataRejectsTruncatedFixedFields(t *testing.T) {
+	name := []byte{1, 'x', 0}
+	for _, tc := range []struct {
+		name  string
+		rtype uint16
+		rdata []byte
+	}{
+		{"SRV short fixed fields", dnsTypeSRV, []byte{0, 1, 0, 2}},
+		{"MX missing preference", dnsTypeMX, []byte{0}},
+		{"KX missing preference", dnsTypeKX, []byte{0}},
+		{"NAPTR short fixed fields", dnsTypeNAPTR, []byte{0, 1, 0}},
+		{"NAPTR short character-string", dnsTypeNAPTR, []byte{0, 1, 0, 2, 200, 's'}},
+		{"NAPTR missing third character-string", dnsTypeNAPTR, []byte{0, 1, 0, 2, 1, 's', 1, 's'}},
+		{"SIG fixed fields only", dnsTypeSIG, make([]byte, 18)},
+		{"SIG without signature", dnsTypeSIG, append(make([]byte, 18), name...)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			flags := make([]uint8, (len(tc.rdata)+3)/4)
+			if markDNSRDataOffsets(tc.rdata, tc.rtype, 0, len(tc.rdata), flags) {
+				t.Fatal("accepted truncated RDATA")
+			}
+		})
 	}
 }

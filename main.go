@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"mime"
 	"net"
 	"net/http"
 	"net/netip"
@@ -88,10 +89,18 @@ const (
 	maxReadNoProgress       = 100
 	shutdownGrace           = 5 * time.Second
 	maxCleanupIntervalSec   = 30
+	// offsetStackBytes sizes the stack-resident compression-offset map for
+	// responses up to 4 x offsetStackBytes bytes. Larger responses fall back to
+	// a heap allocation, so this only affects allocation count, not behaviour.
+	offsetStackBytes = 256
 )
 
 // serviceName is reported by the / and /health endpoints.
 const serviceName = "minimal-hagezi-doh"
+
+// dnsMessageMediaType is the only media type this gateway accepts or sends for
+// DNS wire messages (RFC 8484 Section 6).
+const dnsMessageMediaType = "application/dns-message"
 
 type rateEntry struct {
 	window uint64
@@ -518,8 +527,23 @@ func writeError(w http.ResponseWriter, status int, msg string) {
 }
 
 func isDNSMessageContentType(v string) bool {
-	mediaType, _, _ := strings.Cut(v, ";")
-	return strings.EqualFold(strings.TrimSpace(mediaType), "application/dns-message")
+	// Exact spellings (the usual client output) skip mime.ParseMediaType, which
+	// allocates a parameter map on every call. Anything else takes the full
+	// parse, so parameters and case variants are handled as before.
+	if strings.EqualFold(v, dnsMessageMediaType) {
+		return true
+	}
+	mediaType, _, err := mime.ParseMediaType(v)
+	return err == nil && strings.EqualFold(mediaType, dnsMessageMediaType)
+}
+
+// hasSingleDNSMessageContentType rejects duplicate Content-Type fields rather
+// than letting Header.Get silently select one value from an ambiguous message.
+// Content-Type is a singleton field for this gateway's DoH request/response
+// contract; intermediaries can otherwise disagree about which value applies.
+func hasSingleDNSMessageContentType(header http.Header) bool {
+	values := header.Values("Content-Type")
+	return len(values) == 1 && isDNSMessageContentType(values[0])
 }
 
 // drainBoundedBody consumes a small upstream error response so the loopback
@@ -612,14 +636,15 @@ func dnsNameEnd(msg []byte, offset int, offsetFlags []uint8) (int, bool) {
 			if pointer < 12 || pointer >= offset {
 				return 0, false
 			}
-			// Every earlier section byte has already been classified. A target
-			// must therefore be a label boundary recorded in a parsed name; zero
-			// (unclassified), fixed metadata, and non-name RDATA are all rejected.
-			if len(offsetFlags) != 0 && dnsOffsetState(offsetFlags, pointer) != dnsOffsetNameBoundary {
-				return 0, false
-			}
+			// The target's state is checked by the jumped test at the top of the
+			// loop, which runs on the next iteration. A target must be a label
+			// boundary recorded in a parsed name, so zero (unclassified), fixed
+			// metadata, and non-name RDATA are all rejected there. The root
+			// terminator is a recorded boundary but never a target, so it is
+			// rejected here. Bytes of 0x40 and above are never recorded as label
+			// boundaries, so the state check on the next pass rejects them.
 			targetLabelLen := msg[pointer]
-			if targetLabelLen == 0 || targetLabelLen >= 0x40 {
+			if targetLabelLen == 0 {
 				return 0, false
 			}
 			next = offset + 2
@@ -703,6 +728,40 @@ func validEDNSOptions(msg []byte, start, end int) bool {
 		start += optionLen
 	}
 	return true
+}
+
+// validTSIGRecord validates the structural fields of a response TSIG RR.
+// The gateway does not authenticate the MAC, but it must not forward a
+// malformed record as though it were a well-formed transaction signature.
+// RFC 8945 requires CLASS=ANY, TTL=0, and an uncompressed Algorithm Name.
+// The owner name may use ordinary DNS compression; canonicalization is only
+// required when constructing the TSIG MAC input, which this gateway does not
+// verify.
+func validTSIGRecord(msg []byte, ownerEnd, rdataStart, rdataEnd int) bool {
+	if binary.BigEndian.Uint16(msg[ownerEnd+2:ownerEnd+4]) != 255 ||
+		binary.BigEndian.Uint32(msg[ownerEnd+4:ownerEnd+8]) != 0 {
+		return false
+	}
+
+	algorithmEnd, ok := dnsNameEndUncompressed(msg, rdataStart)
+	// A zero first byte is the root label, a one-byte name, so testing the byte
+	// alone is equivalent to testing for a one-byte root name.
+	if !ok || algorithmEnd > rdataEnd || msg[rdataStart] == 0 {
+		return false // The algorithm name must be a non-root, uncompressed name.
+	}
+	// After Algorithm Name: Time Signed (6), Fudge (2), MAC Size (2),
+	// MAC (variable), Original ID (2), Error (2), Other Len (2), Other Data.
+	if rdataEnd-algorithmEnd < 16 {
+		return false
+	}
+	macSize := int(binary.BigEndian.Uint16(msg[algorithmEnd+8 : algorithmEnd+10]))
+	pos := algorithmEnd + 10
+	if macSize > rdataEnd-pos-6 {
+		return false
+	}
+	pos += macSize
+	otherLen := int(binary.BigEndian.Uint16(msg[pos+4 : pos+6]))
+	return otherLen == rdataEnd-(pos+6)
 }
 
 // dnsOffsetState and setDNSOffsetState pack four 2-bit offset states into each
@@ -900,13 +959,22 @@ func parseDNSMessage(msg []byte, wantResponse bool) (qEnd int, ok bool) {
 	if recordCount > maxDNSRecords {
 		return 0, false
 	}
-	// Only responses need compression-target tracking. Queries with records can
-	// contain only one root-owned OPT record, so their owner name cannot use a
-	// compression pointer. Pack four 2-bit offset states into each byte to keep
-	// the response-side validation map bounded to one quarter of the message.
+	// Only responses with records need compression-target tracking. Queries with
+	// records can contain only one root-owned OPT record, so their owner name
+	// cannot use a compression pointer. Pack four 2-bit offset states into each
+	// byte to keep the response-side validation map bounded to one quarter of the
+	// message. Typical responses fit the stack buffer, so validating them
+	// allocates nothing. The buffer is declared only on this path, so queries
+	// never pay to zero it.
 	var offsetFlags []uint8
 	if wantResponse && recordCount > 0 {
-		offsetFlags = make([]uint8, (len(msg)+3)/4)
+		var offsetStack [offsetStackBytes]uint8
+		need := (len(msg) + 3) / 4
+		if need <= len(offsetStack) {
+			offsetFlags = offsetStack[:need]
+		} else {
+			offsetFlags = make([]uint8, need)
+		}
 	}
 
 	// qdCount was required to be exactly one above, so parse the single
@@ -961,7 +1029,16 @@ func parseDNSMessage(msg []byte, wantResponse bool) (qEnd int, ok bool) {
 				if !validEDNSOptions(msg, rdataStart, rdataEnd) {
 					return 0, false
 				}
-			} else if wantResponse && !markDNSRDataOffsets(msg, rtype, rdataStart, rdataEnd, offsetFlags) {
+			} else if rtype == dnsTypeTSIG {
+				// TSIG's algorithm name is never compressed and the RR has
+				// mandatory CLASS/TTL and length-delimited RDATA fields. The
+				// record is still not authenticated; only its wire structure is
+				// checked here.
+				markDNSNonNameOffsets(offsetFlags, rdataStart, rdataEnd)
+				if !validTSIGRecord(msg, ownerEnd, rdataStart, rdataEnd) {
+					return 0, false
+				}
+			} else if !markDNSRDataOffsets(msg, rtype, rdataStart, rdataEnd, offsetFlags) {
 				return 0, false
 			}
 			// RFC 8945 requires TSIG to be the final Additional record. RFC
@@ -972,7 +1049,7 @@ func parseDNSMessage(msg []byte, wantResponse bool) (qEnd int, ok bool) {
 			if rtype == dnsTypeTSIG && (section != 2 || i != sectionCount-1) {
 				return 0, false
 			}
-			if rtype == dnsTypeSIG && rdataLen >= 2 &&
+			if rtype == dnsTypeSIG &&
 				binary.BigEndian.Uint16(msg[rdataStart:rdataStart+2]) == 0 &&
 				(section != 2 || i != sectionCount-1) {
 				return 0, false
@@ -1053,13 +1130,10 @@ func readLimited(r io.Reader, limit, sizeHint int64) (data []byte, tooLarge bool
 			copy(grown, buf)
 			buf = grown
 		}
-		// Never read past limit+1 bytes in total: the extra byte is only a
-		// marker that the source is too large.
-		room := maxRead - int64(len(buf))
+		// Reads never go past limit+1 bytes in total. That holds without an
+		// explicit clamp: cap(buf) starts at most at maxRead (see above) and
+		// only grows to min(2*cap, maxRead), so cap(buf) <= maxRead always.
 		p := buf[len(buf):cap(buf)]
-		if int64(len(p)) > room {
-			p = p[:room]
-		}
 		n, rerr := r.Read(p)
 		buf = buf[:len(buf)+n]
 		if rerr == io.EOF {
@@ -1123,7 +1197,6 @@ var dnsQueryEncoding = base64.RawURLEncoding.Strict()
 // code on failure. bodyConsumed reports whether a POST body reached EOF, which
 // tells the caller it is safe to clear the short body-read deadline.
 func readDNSQuery(r *http.Request, maxBody int64) ([]byte, int, int, bool) {
-	maxEncoded := base64.RawURLEncoding.EncodedLen(int(maxBody))
 	var msg []byte
 	// bodyConsumed is true only when a POST body reached EOF. The caller uses
 	// this to decide whether it is safe to clear the short connection read
@@ -1131,7 +1204,7 @@ func readDNSQuery(r *http.Request, maxBody int64) ([]byte, int, int, bool) {
 	// net/http to discard after the handler returns.
 	bodyConsumed := false
 	if r.Method == http.MethodPost {
-		if !isDNSMessageContentType(r.Header.Get("Content-Type")) {
+		if !hasSingleDNSMessageContentType(r.Header) {
 			return nil, 0, http.StatusUnsupportedMediaType, false
 		}
 		if r.ContentLength > maxBody {
@@ -1167,6 +1240,7 @@ func readDNSQuery(r *http.Request, maxBody int64) ([]byte, int, int, bool) {
 			}
 			encoded = dnsValues[0]
 		}
+		maxEncoded := base64.RawURLEncoding.EncodedLen(int(maxBody))
 		if len(encoded) > maxEncoded || len(encoded) > defaultMaxGetQuerySize {
 			return nil, 0, http.StatusRequestURITooLong, false
 		}
@@ -1427,8 +1501,8 @@ func (s *server) doh(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadGateway, "dns upstream unavailable")
 		return
 	}
-	uReq.Header.Set("Accept", "application/dns-message")
-	uReq.Header.Set("Content-Type", "application/dns-message")
+	uReq.Header.Set("Accept", dnsMessageMediaType)
+	uReq.Header.Set("Content-Type", dnsMessageMediaType)
 
 	resp, err := s.client.Do(uReq)
 	if err != nil {
@@ -1444,7 +1518,7 @@ func (s *server) doh(w http.ResponseWriter, r *http.Request) {
 		writeUpstreamFailure(w, drainUpstreamErrorBody(resp, s.maxBody), "dns upstream returned an invalid HTTP status")
 		return
 	}
-	if !isDNSMessageContentType(resp.Header.Get("Content-Type")) {
+	if !hasSingleDNSMessageContentType(resp.Header) {
 		writeUpstreamFailure(w, drainUpstreamErrorBody(resp, s.maxBody), "dns upstream returned an invalid content type")
 		return
 	}
@@ -1488,7 +1562,7 @@ func (s *server) doh(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	w.Header().Set("Content-Type", "application/dns-message")
+	w.Header().Set("Content-Type", dnsMessageMediaType)
 	w.Header().Set("Content-Length", strconv.Itoa(len(body)))
 	w.Header().Set("Cache-Control", "no-store")
 	w.WriteHeader(http.StatusOK)
