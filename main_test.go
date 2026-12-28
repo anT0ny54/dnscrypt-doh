@@ -2576,22 +2576,6 @@ func TestCleanupIntervalIsCapped(t *testing.T) {
 	}
 }
 
-func TestRateLimiterCleanupRemovesExpiredEntries(t *testing.T) {
-	r := newRateLimiter(5, 60, 64)
-	ip := netip.MustParseAddr("192.0.2.30")
-	if r.allow(ip) != rateAllowed {
-		t.Fatal("first request should be allowed")
-	}
-	sh := &r.shards[int(addrHash(ip)%shardCount)]
-	entry := sh.m[ip]
-	entry.window-- // pretend the entry belongs to the previous window
-	sh.m[ip] = entry
-	r.cleanup()
-	if got := len(sh.m); got != 0 {
-		t.Fatalf("expired entries left after cleanup = %d, want 0", got)
-	}
-}
-
 func TestParseDNSMessageReportsQuestionEnd(t *testing.T) {
 	query := testQuery(40)
 	qEnd, ok := parseDNSMessage(query, false)

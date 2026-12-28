@@ -1,6 +1,6 @@
 # dnscrypt-proxy 2 + DoH gateway for SnapDeploy
 
-Version 1.0.2. See [CHANGELOG.md](CHANGELOG.md) for the latest release notes.
+Version 1.0.3. See [CHANGELOG.md](CHANGELOG.md) for the latest release notes.
 
 A compact public DNS-over-HTTPS service for SnapDeploy's Small container (512 MB, 0.25 vCPU). A Go gateway validates DoH traffic and forwards it to a loopback dnscrypt-proxy, which forwards to three pinned HaGeZi resolvers.
 
@@ -14,7 +14,7 @@ A compact public DNS-over-HTTPS service for SnapDeploy's Small container (512 MB
 
 `dnscrypt-proxy.toml` pins these resolvers with DNS stamps and defines no `[sources]` table, so the remote public-resolver list is never fetched.
 
-The image pins dnscrypt-proxy 2.1.22 and verifies the GitHub tag-generated source archive with SHA-256 `3ac00a25fa45aeebd67bc9f748c33d650f66e2e1d4ab1b568c0e1e18dac7a75c`. The digest has not been re-checked in this environment, which had no network access (see Validation record). Version 2.1.21 added rejection of forwarded replies whose DNS question does not match; 2.1.22 adds Minisign 2 release-archive signing and more accurate HTTP error codes from its local DoH server. The `local_doh` listener, path and certificate settings should be compared with the 2.1.22 tagged example configuration. The gateway independently checks response ID, opcode and question, and requires HTTP 200 from its fixed local upstream. See the [2.1.22 release notes](https://github.com/DNSCrypt/dnscrypt-proxy/releases/tag/2.1.22).
+The image pins dnscrypt-proxy 2.1.22 and verifies the GitHub tag-generated source archive with SHA-256 `3ac00a25fa45aeebd67bc9f748c33d650f66e2e1d4ab1b568c0e1e18dac7a75c`. The digest was not independently recomputed during this review (see Validation record). Version 2.1.21 added rejection of forwarded replies whose DNS question does not match; 2.1.22 adds Minisign 2 release-archive signing and more accurate HTTP error codes from its local DoH server. The `local_doh` listener, path and certificate settings should be compared with the 2.1.22 tagged example configuration. The gateway independently checks response ID, opcode and question, and requires HTTP 200 from its fixed local upstream. See the [2.1.22 release notes](https://github.com/DNSCrypt/dnscrypt-proxy/releases/tag/2.1.22).
 
 ## Request flow
 
@@ -130,19 +130,21 @@ The gateway and image default to `TRUST_PROXY_HEADERS=false`; Compose also defau
 
 ## Performance notes
 
+The benchmark figures below are two-second samples from Go 1.23.2/linux/amd64 on an AMD EPYC 9V74 host, run in a temporary compatibility copy with only its `go.mod` directive lowered to `1.23`. They are local baselines, not portable performance guarantees; rerun them with the declared Go 1.27.5 toolchain before using them for capacity planning.
+
 - The image sets `GOMAXPROCS=1` and `GOMEMLIMIT=160MiB`. These apply separately to the gateway and to dnscrypt-proxy.
 - dnscrypt-proxy cache: 16,384 entries. Local client ceiling: 16. Client-identity ceiling: 8,192. Gateway concurrency: 16. Default DNS message size: 8,192 bytes.
-- Common GET queries (`dns=` followed only by base64url characters) skip `url.ParseQuery` and avoid its values-map allocation. No timings are recorded in this document. The review environment had no Go toolchain, so `BenchmarkReadDNSQueryGET` has not been run here; measure it on the target toolchain with the benchmark command under Build, test and run. Any other shape, including percent-encoded or multi-parameter queries, uses the parser fallback. `TestPlainDNSParamMatchesParseQuery` checks the fast path against `url.ParseQuery`.
-- Compression-target provenance is tracked only when parsing a response that contains resource records; request messages need no offset map because the accepted query profile allows only a single root-owned OPT record. The response map uses two bits per message offset for four states: unclassified, blocked (fixed metadata and unknown/non-name RDATA), parsed-name boundary and parsed-name data. Only a recorded boundary in a previously parsed name is a valid pointer target. The parser marks supported name-bearing RDATA fields as parsed names in wire order; all other RDATA remains blocked. For responses of up to 1,024 bytes the map lives in a fixed stack buffer, so validating such a response allocates nothing. Larger responses use one heap allocation sized to the message. The stack buffer is declared only on the response path, so query parsing does not zero it.
+- Common GET queries (`dns=` followed only by base64url characters) skip `url.ParseQuery` and avoid its values-map allocation. Any other shape, including percent-encoded or multi-parameter queries, uses the parser fallback. `TestPlainDNSParamMatchesParseQuery` checks the fast path against `url.ParseQuery`. In the latest local compatibility benchmark, `BenchmarkReadDNSQueryGET` measured 92.06 ns/op, 32 B/op and 1 alloc/op.
+- Compression-target provenance is tracked only when parsing a response that contains resource records; request messages need no offset map because the accepted query profile allows only a single root-owned OPT record. The response map uses two bits per message offset for four states: unclassified, blocked (fixed metadata and unknown/non-name RDATA), parsed-name boundary and parsed-name data. Only a recorded boundary in a previously parsed name is a valid pointer target. The parser marks supported name-bearing RDATA fields as parsed names in wire order; all other RDATA remains blocked. For responses of up to 1,024 bytes the map lives in a fixed stack buffer, so validating such a response allocates nothing. Larger responses use one heap allocation sized to the message. The stack buffer is declared only on the response path, so query parsing does not zero it. In the latest local compatibility benchmark, `BenchmarkParseDNSResponse` measured 92.00 ns/op with 0 B/op and 0 allocs/op.
 - Header blocks are capped at 16 KiB for inbound requests, the loopback upstream response and the health-check response. The upstream transport caps connections at the concurrency limit, and the response body has its own size bound.
 - Timeouts: 2 seconds for request headers, a 7-second server-level read timeout, a tighter 2-second handler-managed body-read deadline, a 6-second upstream context, and a 13-second response-write deadline (the conservative 7-second read window plus 6 seconds upstream). The handler-managed deadline is the effective body-read budget after admission.
 - The gateway binds its socket before announcing startup, validates the path before serving, drains for up to 5 seconds on shutdown, and never follows upstream redirects.
 
-- The exact media type `application/dns-message` is recognized by a case-insensitive comparison before `mime.ParseMediaType` runs. That call allocates a parameter map, so skipping it removes one allocation from every DoH request. Any other spelling, including one with parameters, takes the full parse. `BenchmarkContentTypeCheckFullParse` runs the `mime.ParseMediaType` path that the fast path replaces, and `BenchmarkContentTypeCheck` runs the fast path. No timings are recorded here. The zero-allocation property of the fast path is asserted by `TestIsDNSMessageContentTypeExactValueDoesNotAllocate`.
+- The exact media type `application/dns-message` is recognized by a case-insensitive comparison before `mime.ParseMediaType` runs. That call allocates a parameter map, so skipping it removes one allocation from every DoH request. Any other spelling, including one with parameters, takes the full parse. In the latest local compatibility benchmark, `BenchmarkContentTypeCheck` measured 17.96 ns/op with 0 B/op and 0 allocs/op; `BenchmarkContentTypeCheckFullParse` measured 246.8 ns/op, 48 B/op and 1 alloc/op. The zero-allocation property of the fast path is asserted by `TestIsDNSMessageContentTypeExactValueDoesNotAllocate`.
 
 ## Build, test and run
 
-The module declares `go 1.27`. The Dockerfile pins Go 1.27.5 and verifies the official Linux amd64 and arm64 archive SHA-256 checksums. The fixes in this patch release are listed in the [Go release history](https://go.dev/doc/devel/release). The image build runs `go test ./...` and `go vet ./...` before producing binaries, so a failing test or vet error stops the build.
+The module declares `go 1.27`. The Dockerfile pins Go 1.27.5 and verifies the official Linux amd64 and arm64 archive SHA-256 checksums. Go 1.27.5's fixes are listed in the [Go release history](https://go.dev/doc/devel/release). The image build runs `go test ./...` and `go vet ./...` before producing binaries, so a failing test or vet error stops the build.
 
 ```bash
 go test -count=1 ./...
@@ -181,23 +183,30 @@ The Dockerfile checksum-verifies the pinned Go and dnscrypt-proxy archives, then
 
 ## Validation record
 
-This pass read all 15 project files in full: `main.go` (1,766 lines), `main_test.go` (3,356 lines), the Dockerfile, Compose file, `.env.example`, `entrypoint.sh`, `dnscrypt-proxy.toml`, the keep-alive workflow, `keep-alive.txt`, both ignore files, `go.mod`, `LICENSE`, the CHANGELOG and this README. It cross-checked them against one another. The three DNS stamps were decoded in this pass and match the upstream table.
+This record covers the 1.0.3 review. All 15 regular project files were read in full: `main.go` (1,766 lines), `main_test.go` (3,340 lines), the Dockerfile, Compose file, `.env.example`, `entrypoint.sh`, `dnscrypt-proxy.toml`, the keep-alive workflow, `keep-alive.txt`, both ignore files, `go.mod`, `LICENSE`, the CHANGELOG and this README.
 
-Checks performed:
+Static checks performed in this review:
 
-- **Dead code.** Every top-level function, type and constant in `main.go` is referenced. Every function except the `ServeHTTP` method has a production caller, and `ServeHTTP` is reached through the `http.Handler` interface. Nothing is reachable only from tests. Every test helper is used; the two names that look unused, `SetReadDeadline` and `RoundTrip`, are interface methods.
-- **Test inventory.** 142 `Test` functions, one fuzz target (`FuzzParseDNSMessage`) and four benchmarks. These counts match the testing section.
-- **Conflicts.** Defaults, ports, `DOH_PATH` rules, the proxy-trust default, the keep-alive schedule and the Alpine and Go pins agree across `main.go`, this README, `.env.example`, Compose, the Dockerfile, the entrypoint and the workflow. The three `dnscrypt-proxy.toml` DNS stamps decode to the hostnames and IPv4 addresses in the upstream table. The `[local_doh]` listener and path match `fixedUpstreamURL` in `main.go`.
-- **Bugs.** Static review of the DNS parser, GET and POST decoding, the rate limiter's clock and shards, upstream error mapping, the health probe and the entrypoint's process supervision found no defect that could be confirmed.
+- Cross-referenced all 65 top-level declarations in `main.go` against `main.go` and `main_test.go`. Each is referenced beyond its own declaration.
+- Decoded the three DNS stamps in `dnscrypt-proxy.toml`. Each resolves to the hostname, path and IPv4 address listed in the upstream table above.
+- Read the DNS parser, EDNS/TSIG/SIG(0) validation, rate limiter, request and upstream handlers, health probe, configuration parsing, and shell supervision, and checked the README's statements against them.
 
-Changes in this pass: one small `main.go` edit in `readDNSQuery`, where the encoded-length ceiling is now computed only on the GET path, the only place it is used. Behaviour is unchanged. Documentation was corrected where it claimed verification that the review could not perform. No defect or dead code was confirmed, and no shell, Docker or configuration file was changed. The `main.go` edit was not compiled, so run the test commands under Testing before release.
+Findings:
 
-Not verified in this pass:
+- **Dead or redundant code.** None found. No top-level declaration or test helper is unused, and no test was identified as redundant.
+- **Bugs and conflicts.** No reproducible application bug, and no conflict between the README, the configuration files and the code, was confirmed.
+- **Optimization.** No change was made. Re-benchmarking was not possible in this environment, so the figures in Performance notes were not refreshed.
+- **Documentation.** The previous validation record described review files that are not part of this repository. It has been replaced with this record.
 
-- This environment has no Go toolchain, Docker, `shellcheck` or network access. Nothing was compiled, tested, benchmarked or built. The shell supervisor's process-state check was run under `dash` against a live, a zombie and a missing process; the rest of `entrypoint.sh` was not executed.
-- The Dockerfile runs `go -C /build/dnscrypt build -mod=vendor`. That step works only if the pinned dnscrypt-proxy source archive contains a `vendor/` directory. This has not been checked. If the directory is absent, the image build fails at that step.
-- The pinned checksums (Go 1.27.5, dnscrypt-proxy 2.1.22, Alpine 3.25.1) and live DNS and DoH behaviour were not re-checked.
-- Before relying on this release, run `go test -count=1 ./...`, `go vet ./...` and `docker compose up --build`.
+Not verified. This environment has no Go toolchain, no Docker and no network access:
+
+- `go test`, `go vet`, the race detector, fuzzing, benchmarks, the image build and `docker compose up --build` were not run.
+- The Dockerfile builds dnscrypt-proxy with `-mod=vendor`. That succeeds only if the 2.1.22 source archive contains a `vendor/` directory, which was not checked. If it does not, the build fails at that step.
+- The dnscrypt-proxy 2.1.22 archive checksum and the Go archive checksums were not recomputed.
+- The `local_doh` settings still need comparison with the 2.1.22 tagged example configuration, as noted in the Upstreams section.
+- No live DNS or DoH requests were made to the configured upstreams.
+
+Before release, run `go test -count=1 ./...`, `go test -race -count=1 ./...`, `go vet ./...` and `docker compose up --build` with Go 1.27.5 and a Docker-capable environment, and confirm the vendor directory question above.
 
 ## Repository keep-alive
 

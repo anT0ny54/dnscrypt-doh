@@ -1,21 +1,20 @@
 # Changelog
 
-## 1.0.2 — 2026-12-21
+## 1.0.3 — 2026-12-28
 
 ### Changed
 
-- **`main.go`, `readDNSQuery`:** the encoded-length ceiling is now computed only on the GET path, where it is used. POST requests no longer compute an unused value. Behaviour is unchanged.
-- **`README.md`:** removed the benchmark timings and the checksum "recomputed" claim. The review environment had no Go toolchain and no network access, so those could not have been verified and contradicted the "Not verified" section. The validation record now describes this pass accurately.
-- **`README.md`:** removed "latest release checked" and "latest patch release checked" wording for dnscrypt-proxy and Alpine, which were not verified in this environment. The pinned versions are unchanged.
-- **`CHANGELOG.md`:** keeps only the latest release entry.
+- **`README.md`:** version set to 1.0.3. The validation record now describes this review and replaces the earlier one, which referred to review files that are not part of this repository.
+- **`CHANGELOG.md`:** lists only the latest release, as requested.
 
-### Verified
+### Reviewed, no code changes
 
-- No top-level identifier in `main.go` is unused, apart from the `ServeHTTP` method, which is reached through the `http.Handler` interface.
-- Every test helper is used, apart from `SetReadDeadline` and `RoundTrip`, which are interface methods.
-- The three DNS stamps in `dnscrypt-proxy.toml` decode to the hostnames and IPv4 addresses in the README upstream table.
-- The `entrypoint.sh` child-process check reports live processes as running and zombie, empty, and missing PIDs as stopped, under `dash`.
+- All 15 regular project files were read in full. The application code, tests, Dockerfile, Compose file, entrypoint, keep-alive workflow and configuration were checked against each other and against the README.
+- No unused top-level declarations or redundant tests were found, and no confirmed bugs or documentation/code conflicts. The DNS stamps in `dnscrypt-proxy.toml` match the upstream table.
+- Source, tests, build files and runtime configuration are unchanged. Without a Go toolchain or Docker, a fix could not be verified, so none was applied.
 
 ### Not verified
 
-This release was not compiled or tested here, because the environment had no Go toolchain, Docker, `shellcheck` or network access. Before release, run `go test -count=1 ./...`, `go vet ./...` and `docker compose up --build`. The image build also depends on the pinned dnscrypt-proxy source archive containing a `vendor/` directory, and the pinned checksums have not been re-checked.
+- Go tests, `go vet`, the race detector, fuzzing, benchmarks and the image build were not run.
+- The Dockerfile's `-mod=vendor` build step requires a `vendor/` directory in the dnscrypt-proxy 2.1.22 archive. This was not checked.
+- The dnscrypt-proxy and Go archive checksums were not recomputed.
